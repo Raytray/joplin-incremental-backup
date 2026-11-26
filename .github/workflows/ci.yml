@@ -116,9 +116,11 @@ jobs:
           JOPLIN_E2E_WORKDIR: ${{ runner.temp }}/joplin-e2e
 
       - name: Upload Joplin logs
-        # Artifact actions v4+ refuse to run off github.com (GHES check), e.g. on Forgejo.
-        if: failure() && github.server_url == 'https://github.com'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # christopherhx/gitea-upload-artifact is actions/upload-artifact with the check that
+        # refuses to run off github.com turned off, so one step uploads on GitHub and Forgejo.
+        # Its v4 branch (upstream 4.2.0), because Forgejo 17 rejects v6 and v7's requests.
+        if: failure()
+        uses: christopherhx/gitea-upload-artifact@81f940d004763f986ba3582c007fd842dd5cb0d7 # v4
         with:
           name: e2e-logs-joplin-${{ matrix.joplin }}
           path: |
@@ -127,4 +129,5 @@ jobs:
             ${{ runner.temp }}/joplin-e2e/*/backups/**/manifest.json
             /dev/shm/joplin-e2e-backups-*/backups/**/manifest.json
           if-no-files-found: warn
-          retention-days: 14
+          # On Forgejo, 0 leaves expiry to the server's ARTIFACT_RETENTION_DAYS.
+          retention-days: ${{ github.server_url == 'https://github.com' && 14 || 0 }}
