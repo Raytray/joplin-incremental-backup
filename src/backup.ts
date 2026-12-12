@@ -30,6 +30,7 @@ import {
   addInitializedBackupRoot,
   getLastBackup,
   configuredBackupRoot,
+  BYTES_PER_MIB,
   getSettings,
   isKnownBackupRoot,
   parseLastBackup,
@@ -304,7 +305,8 @@ async function resolveContext(options: BackupOptions): Promise<ResolvedContext> 
     activeDir: activeDirPath(backupRoot),
     staleLockMs: options.staleLockMs ?? DEFAULT_STALE_LOCK_MS,
     exportRetries: options.exportRetries ?? DEFAULT_EXPORT_RETRIES,
-    minFreeBytes: options.minFreeBytes,
+    // The option is for tests; otherwise the user's setting decides.
+    minFreeBytes: options.minFreeBytes ?? settings.minFreeSpaceMb * BYTES_PER_MIB,
   };
 }
 
@@ -499,7 +501,11 @@ export async function runBackup(options: BackupOptions = {}): Promise<BackupResu
     // Reading the inventory is many Data API calls; retry the same transient
     // errors (e.g. "database is locked" during sync) that the export retries.
     const inventory = await retryTransient(
-      () => collectVaultInventory({ includeNoteTags: settings.onlyOnChange }),
+      () =>
+        collectVaultInventory({
+          includeNoteTags: settings.onlyOnChange,
+          excludedNotebooks: settings.excludedNotebooks,
+        }),
       context.exportRetries,
     );
     const currentFingerprint = inventory.fingerprint;
@@ -570,7 +576,7 @@ export async function runBackup(options: BackupOptions = {}): Promise<BackupResu
         // Read the notebook list right before each attempt so a notebook created
         // or deleted during the inventory scan (or between retries) is not
         // missed or passed to the exporter after it is gone.
-        folderIds = await getAllFolderIds();
+        folderIds = await getAllFolderIds(settings.excludedNotebooks);
         logger.info(`Exporting ${folderIds.length} notebook(s)...`);
         // Each attempt starts from an empty directory so a partial export from
         // a failed attempt can never end up in the snapshot.
@@ -603,6 +609,14 @@ export async function runBackup(options: BackupOptions = {}): Promise<BackupResu
         exportWarnings,
       );
     }
+
+    // Joplin exports every sub-notebook of a notebook it is given, so an
+    // excluded notebook inside a kept one is in the export; drop it.
+    await Promise.all(
+      inventory.excludedItemIds.map((id) =>
+        fs.rm(path.join(exportDir, `${id}.md`), { force: true }),
+      ),
+    );
 
     logger.info('Collecting exported files...');
     // Paths only: hashing reads every byte anyway and gives the sizes, so a

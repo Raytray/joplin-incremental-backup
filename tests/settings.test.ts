@@ -7,7 +7,9 @@ import {
   buildSettings,
   getSettings,
   isSchedulerEnabled,
+  nextTimeOfDayAfter,
   normalizeInterval,
+  normalizeTimeOfDay,
   registerSettings,
   RETIRED_SETTING_KEYS,
   SETTING_KEYS,
@@ -39,6 +41,9 @@ describe('getSettings', () => {
       [SETTING_KEYS.backupInterval]: 12,
       [SETTING_KEYS.onlyOnChange]: false,
       [SETTING_KEYS.stageLocally]: true,
+      [SETTING_KEYS.minFreeSpaceMb]: 256,
+      [SETTING_KEYS.excludedNotebooks]: ' Scratch, ,Work/Archive ',
+      [SETTING_KEYS.backupTimeOfDay]: '2:30',
       [SETTING_KEYS.lastBackup]: '2026-01-01T00:00:00.000Z',
       [SETTING_KEYS.lastSnapshot]: '20260101T000000',
       [SETTING_KEYS.initializedBackupRoots]: '["/tmp/backups"]',
@@ -48,8 +53,11 @@ describe('getSettings', () => {
       backupPath: '/tmp/backups',
       backupRetention: 3,
       backupInterval: 12,
+      backupTimeOfDay: '02:30',
       onlyOnChange: false,
       stageLocally: true,
+      minFreeSpaceMb: 256,
+      excludedNotebooks: ['Scratch', 'Work/Archive'],
       lastBackup: '2026-01-01T00:00:00.000Z',
       lastSnapshot: '20260101T000000',
       lastBackupResult: '',
@@ -245,6 +253,23 @@ describe('registerSettings', () => {
     expect(settings[SETTING_KEYS.backupInterval].value).toBe(24);
     expect(settings[SETTING_KEYS.onlyOnChange].value).toBe(true);
     expect(settings[SETTING_KEYS.stageLocally].value).toBe(false);
+    expect(settings[SETTING_KEYS.minFreeSpaceMb].value).toBe(1024);
+  });
+
+  it('normalizes minFreeSpaceMb, falling back to 1024 for unusable values', async () => {
+    for (const [stored, expected] of [
+      [undefined, 1024],
+      ['', 1024],
+      ['abc', 1024],
+      [-5, 1024],
+      [0, 0],
+      [512.9, 512],
+      ['300', 300],
+      [Number.MAX_SAFE_INTEGER, 1024 * 1024],
+    ] as const) {
+      mockState.values = { [SETTING_KEYS.minFreeSpaceMb]: stored };
+      expect((await getSettings()).minFreeSpaceMb, String(stored)).toBe(expected);
+    }
   });
 
   it('reads local staging as off unless it is explicitly on', async () => {
@@ -256,6 +281,38 @@ describe('registerSettings', () => {
       mockState.values = { [SETTING_KEYS.stageLocally]: stored };
       expect((await getSettings()).stageLocally).toBe(expected);
     }
+  });
+});
+
+describe('time of day', () => {
+  it('normalizes valid values and rejects the rest', () => {
+    expect(normalizeTimeOfDay('02:00')).toBe('02:00');
+    expect(normalizeTimeOfDay(' 2:05 ')).toBe('02:05');
+    expect(normalizeTimeOfDay('23:59')).toBe('23:59');
+    for (const bad of ['', '24:00', '12:60', '2am', '12', '12:5', undefined, 5]) {
+      expect(normalizeTimeOfDay(bad), String(bad)).toBe('');
+    }
+  });
+
+  it('finds the first matching local time strictly after a moment', () => {
+    const at = (h: number, m: number, day: number) => new Date(2026, 5, day, h, m).getTime();
+    expect(nextTimeOfDayAfter(at(1, 0, 10), '02:00')).toBe(at(2, 0, 10));
+    expect(nextTimeOfDayAfter(at(2, 0, 10), '02:00')).toBe(at(2, 0, 11));
+    expect(nextTimeOfDayAfter(at(23, 0, 10), '02:00')).toBe(at(2, 0, 11));
+  });
+
+  it('warns when a configured time cannot be used', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    mockState.values = { [SETTING_KEYS.backupTimeOfDay]: '2pm' };
+    expect((await getSettings()).backupTimeOfDay).toBe('');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('2pm'));
+    warn.mockRestore();
+  });
+
+  it('is registered as a public text setting that is empty by default', () => {
+    const item = buildSettings()[SETTING_KEYS.backupTimeOfDay];
+    expect(item.value).toBe('');
+    expect(item.public).toBe(true);
   });
 });
 

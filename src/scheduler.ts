@@ -7,6 +7,7 @@ import {
   getSettings,
   hasBackupPath,
   isSchedulerEnabled,
+  nextTimeOfDayAfter,
   parseLastBackup,
   SETTING_KEYS,
 } from './settings';
@@ -95,6 +96,8 @@ export class Scheduler {
   private handle: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private intervalMs = 0;
+  /** `HH:MM` the daily run follows, or `''` to run every `intervalMs`. */
+  private timeOfDay = '';
   /**
    * Bumped whenever the schedule is replaced or stopped. A timer or an
    * in-flight backup belongs to the generation it was armed in; when it
@@ -174,18 +177,31 @@ export class Scheduler {
   }
 
   /**
+   * When the run after one that happened at `fromMs` is due: a full interval
+   * later, or the next `timeOfDay` when one is set.
+   */
+  private nextDueAfter(fromMs: number): number {
+    return this.timeOfDay ? nextTimeOfDayAfter(fromMs, this.timeOfDay) : fromMs + this.intervalMs;
+  }
+
+  /**
    * Decide when the next backup is due and arm the timer.
    *
    *  - never backed up            → run shortly after startup
    *  - overdue by ≥ 2 intervals    → run shortly after startup
    *  - overdue by ≥ 1 interval     → run at the next interval boundary
    *  - otherwise                  → run when the interval elapses
+   *
+   * With a `timeOfDay` (`HH:MM`) the backup runs once a day instead: at the
+   * first such time after the last backup, or shortly after startup when that
+   * time has already passed (Joplin was closed then).
    */
   start(
     intervalHours: number,
     lastBackupIso?: string,
     /** The persisted `lastBackup`, when `lastBackupIso` deliberately differs from it. */
     observedLastBackupIso = lastBackupIso,
+    timeOfDay = '',
   ): void {
     this.stop();
     this.observedLastBackup = parseLastBackup(observedLastBackupIso) ?? Number.NEGATIVE_INFINITY;
@@ -194,13 +210,30 @@ export class Scheduler {
 
     if (!isSchedulerEnabled(intervalHours)) {
       this.intervalMs = 0;
+      this.timeOfDay = '';
       logger.info('Auto-backup disabled (interval is 0).');
       return;
     }
 
     this.intervalMs = intervalHours * HOUR_IN_MS;
+    this.timeOfDay = timeOfDay;
     const lastBackupMs = parseLastBackup(lastBackupIso);
     const now = this.now();
+
+    if (timeOfDay) {
+      // Failure retries are capped by the interval; a daily schedule retries
+      // within the day, never later than the next daily run.
+      this.intervalMs = 24 * HOUR_IN_MS;
+      const dueAt = lastBackupMs === null ? now : nextTimeOfDayAfter(lastBackupMs, timeOfDay);
+      if (dueAt <= now) {
+        logger.info(`The daily ${timeOfDay} backup is due; scheduling it after startup.`);
+        this.armAt(now + CATCH_UP_GRACE_MS);
+      } else {
+        logger.info(`Scheduling the daily backup for ${new Date(dueAt).toString()}.`);
+        this.armAt(dueAt);
+      }
+      return;
+    }
 
     if (lastBackupMs === null) {
       logger.info('No previous backup recorded; scheduling a backup after startup.');
@@ -304,7 +337,7 @@ export class Scheduler {
       // A backup succeeded, so the failure streak is over.
       this.consecutiveFailures = 0;
       this.observedLastBackup = latest;
-      this.armAt(latest + this.intervalMs);
+      this.armAt(this.nextDueAfter(latest));
       return;
     }
 
@@ -346,11 +379,11 @@ export class Scheduler {
     const { result } = outcome;
 
     if (result.supersededBy !== undefined) {
-      this.armAt(result.supersededBy + this.intervalMs);
+      this.armAt(this.nextDueAfter(result.supersededBy));
       return;
     }
 
-    this.armAt(this.now() + this.intervalMs);
+    this.armAt(this.nextDueAfter(this.now()));
   }
 
   /**
@@ -375,11 +408,16 @@ export class Scheduler {
     const pathChanged = previousPath !== undefined && previousPath !== settings.backupPath;
     if (pathChanged && !(await this.hasSnapshots(settings.backupPath))) {
       logger.info('Backup directory changed to one with no snapshots; scheduling a backup soon.');
-      this.start(settings.backupInterval, undefined, settings.lastBackup);
+      this.start(settings.backupInterval, undefined, settings.lastBackup, settings.backupTimeOfDay);
       return;
     }
 
-    this.start(settings.backupInterval, settings.lastBackup);
+    this.start(
+      settings.backupInterval,
+      settings.lastBackup,
+      settings.lastBackup,
+      settings.backupTimeOfDay,
+    );
   }
 
   /** Read the settings, start the timer, and watch for setting changes. */
@@ -392,9 +430,12 @@ export class Scheduler {
   }
 
   async handleSettingsChange(keys: readonly string[]): Promise<void> {
-    if (!keys.includes(SETTING_KEYS.backupInterval) && !keys.includes(SETTING_KEYS.backupPath)) {
-      return;
-    }
+    const relevant = [
+      SETTING_KEYS.backupInterval,
+      SETTING_KEYS.backupPath,
+      SETTING_KEYS.backupTimeOfDay,
+    ];
+    if (!relevant.some((key) => keys.includes(key))) return;
 
     try {
       await this.applySettings(await this.loadSettings());

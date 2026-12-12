@@ -392,8 +392,11 @@ export class JoplinInstance {
   // it, i.e. once it is committed. The Data API can answer before its write
   // commits (seen on 3.2.11); a stop right after would roll it back.
 
-  async createFolder(title: string): Promise<JoplinApiItem> {
-    const folder = await this.api<JoplinApiItem>('POST', 'folders', { title });
+  async createFolder(title: string, parentId?: string): Promise<JoplinApiItem> {
+    const folder = await this.api<JoplinApiItem>('POST', 'folders', {
+      title,
+      ...(parentId ? { parent_id: parentId } : {}),
+    });
     await this.awaitCommitted(`folder ${folder.id}`, 'SELECT 1 FROM folders WHERE id = ?', [
       folder.id,
     ]);
