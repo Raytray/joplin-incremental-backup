@@ -4,6 +4,7 @@ import { SettingItemSubType, SettingItemType } from 'api/types';
 import type { SettingItem, SettingSection } from 'api/types';
 import { logger } from './logger';
 import { clampRetention, DEFAULT_RETENTION, MIN_RETENTION } from './retention';
+import { DEFAULT_MIN_FREE_BYTES } from './platform';
 import { resolveBackupRoot } from './snapshots';
 
 export const SETTING_SECTION_NAME = 'incrementalBackup';
@@ -12,8 +13,11 @@ export const SETTING_KEYS = {
   backupPath: 'backupPath',
   backupRetention: 'backupRetention',
   backupInterval: 'backupInterval',
+  backupTimeOfDay: 'backupTimeOfDay',
   onlyOnChange: 'onlyOnChange',
   stageLocally: 'stageLocally',
+  minFreeSpaceMb: 'minFreeSpaceMb',
+  excludedNotebooks: 'excludedNotebooks',
   lastBackup: 'lastBackup',
   lastSnapshot: 'lastSnapshot',
   // Human-readable summary of the most recent backup run, shown by
@@ -26,15 +30,29 @@ export const SETTING_KEYS = {
 
 export const DEFAULT_INTERVAL_HOURS = 24;
 
+export const BYTES_PER_MIB = 1024 * 1024;
+/** Default for `minFreeSpaceMb`: the same threshold as `DEFAULT_MIN_FREE_BYTES`. */
+export const DEFAULT_MIN_FREE_SPACE_MB = DEFAULT_MIN_FREE_BYTES / BYTES_PER_MIB;
+export const MAX_MIN_FREE_SPACE_MB = 1024 * 1024; // 1 TiB
+
 const WIN32_MAX_SAFE_PATH_LENGTH = 180;
 
 export interface Settings {
   backupPath: string;
   backupRetention: number;
   backupInterval: number;
+  /**
+   * Local time (`HH:MM`) after which the daily automatic backup runs, or `''` to
+   * back up every `backupInterval` hours instead.
+   */
+  backupTimeOfDay: string;
   onlyOnChange: boolean;
   /** Export to a local folder first and write only new or changed files to the backup directory. */
   stageLocally: boolean;
+  /** Backups are refused when the backup drive has less than this much free space (MiB). */
+  minFreeSpaceMb: number;
+  /** Notebook titles or `Parent/Child` paths left out of backups, with their sub-notebooks. */
+  excludedNotebooks: string[];
   lastBackup: string;
   lastSnapshot: string;
   lastBackupResult?: string;
@@ -76,6 +94,18 @@ export function buildSettings(): Record<string, SettingItem> {
       maximum: 8760,
       step: 1,
     },
+    [SETTING_KEYS.backupTimeOfDay]: {
+      value: '',
+      type: SettingItemType.String,
+      public: true,
+      advanced: true,
+      section: SETTING_SECTION_NAME,
+      label: 'Auto-backup time of day (HH:MM)',
+      description:
+        'Optional, 24-hour local time such as 02:00. When set, automatic backups run once a ' +
+        'day, at the first opportunity after that time (including when Joplin was closed at ' +
+        'that time), instead of every N hours. The interval above must still be above 0.',
+    },
     [SETTING_KEYS.onlyOnChange]: {
       value: true,
       type: SettingItemType.Bool,
@@ -96,6 +126,33 @@ export function buildSettings(): Record<string, SettingItem> {
         'changed files to the backup directory. Saves time and wear on slow or flash backup ' +
         'drives, but needs free local space about the size of the vault. If the local folder ' +
         'cannot be used, the backup is staged on the backup drive as usual.',
+    },
+    [SETTING_KEYS.minFreeSpaceMb]: {
+      value: DEFAULT_MIN_FREE_SPACE_MB,
+      type: SettingItemType.Int,
+      public: true,
+      advanced: true,
+      section: SETTING_SECTION_NAME,
+      label: 'Minimum free space on the backup drive (MB)',
+      description:
+        'A backup is refused when the backup drive has less free space than this. Lower it for ' +
+        'small drives, raise it for large vaults. Set to 0 to turn the check off.',
+      minimum: 0,
+      maximum: MAX_MIN_FREE_SPACE_MB,
+      step: 64,
+    },
+    [SETTING_KEYS.excludedNotebooks]: {
+      value: '',
+      type: SettingItemType.String,
+      public: true,
+      advanced: true,
+      section: SETTING_SECTION_NAME,
+      label: 'Notebooks to leave out of backups',
+      description:
+        'Comma-separated notebook names, such as "Scratch, Web Clips". Use Parent/Child to ' +
+        'name a sub-notebook. Names are not case-sensitive, and sub-notebooks are left out ' +
+        'too. Notes in these notebooks are not backed up, and changes to them do not trigger ' +
+        'a backup. Attachments are still only exported when a backed-up note uses them.',
     },
     [SETTING_KEYS.lastBackup]: {
       value: '',
@@ -199,6 +256,66 @@ export function normalizeInterval(value: unknown): number {
   return Math.floor(parsed);
 }
 
+/** Parse `HH:MM` (24-hour, leading zero optional); `null` for anything else. */
+export function parseTimeOfDay(value: unknown): { hours: number; minutes: number } | null {
+  if (typeof value !== 'string') return null;
+  const match = /^(\d{1,2}):(\d{2})$/.exec(value.trim());
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours > 23 || minutes > 59) return null;
+  return { hours, minutes };
+}
+
+/** Canonical `HH:MM`, or `''` when unset or invalid (then the interval applies). */
+export function normalizeTimeOfDay(value: unknown): string {
+  const parsed = parseTimeOfDay(value);
+  if (!parsed) return '';
+  return `${String(parsed.hours).padStart(2, '0')}:${String(parsed.minutes).padStart(2, '0')}`;
+}
+
+/**
+ * The first local `HH:MM` strictly after `afterMs`, in ms since the epoch.
+ * Built from calendar fields, so it stays on the wall-clock time across DST.
+ */
+export function nextTimeOfDayAfter(afterMs: number, timeOfDay: string): number {
+  const parsed = parseTimeOfDay(timeOfDay);
+  if (!parsed) throw new Error(`Invalid time of day "${timeOfDay}".`);
+  const candidate = new Date(afterMs);
+  candidate.setHours(parsed.hours, parsed.minutes, 0, 0);
+  if (candidate.getTime() <= afterMs) {
+    candidate.setDate(candidate.getDate() + 1);
+    candidate.setHours(parsed.hours, parsed.minutes, 0, 0);
+  }
+  return candidate.getTime();
+}
+
+/** Split the `excludedNotebooks` setting into trimmed, non-empty entries. */
+export function parseExcludedNotebooks(value: unknown): string[] {
+  if (typeof value !== 'string') return [];
+  return value
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter((entry) => entry !== '');
+}
+
+function readTimeOfDay(value: unknown): string {
+  const normalized = normalizeTimeOfDay(value);
+  if (!normalized && typeof value === 'string' && value.trim() !== '') {
+    logger.warn(`Ignoring auto-backup time "${value}": use 24-hour HH:MM, such as 02:00.`);
+  }
+  return normalized;
+}
+
+/** Clamp a `minFreeSpaceMb` value; anything unusable falls back to the default. */
+export function normalizeMinFreeSpaceMb(value: unknown): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (value === '' || value === null || !Number.isFinite(parsed) || parsed < 0) {
+    return DEFAULT_MIN_FREE_SPACE_MB;
+  }
+  return Math.min(Math.floor(parsed), MAX_MIN_FREE_SPACE_MB);
+}
+
 export const MISSING_BACKUP_PATH_MESSAGE =
   'No backup directory is set. Choose one in Tools > Options > Incremental Backup.';
 
@@ -268,8 +385,11 @@ export async function getSettings(): Promise<Settings> {
     backupPath,
     backupRetention: clampRetention(values[SETTING_KEYS.backupRetention]),
     backupInterval: normalizeInterval(values[SETTING_KEYS.backupInterval]),
+    backupTimeOfDay: readTimeOfDay(values[SETTING_KEYS.backupTimeOfDay]),
     onlyOnChange: values[SETTING_KEYS.onlyOnChange] !== false,
     stageLocally: values[SETTING_KEYS.stageLocally] === true,
+    minFreeSpaceMb: normalizeMinFreeSpaceMb(values[SETTING_KEYS.minFreeSpaceMb]),
+    excludedNotebooks: parseExcludedNotebooks(values[SETTING_KEYS.excludedNotebooks]),
     lastBackup: String(values[SETTING_KEYS.lastBackup] ?? ''),
     lastSnapshot: String(values[SETTING_KEYS.lastSnapshot] ?? ''),
     lastBackupResult: String(values[SETTING_KEYS.lastBackupResult] ?? ''),

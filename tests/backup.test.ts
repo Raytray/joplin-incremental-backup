@@ -25,6 +25,7 @@ import {
   digestPairs,
   fingerprintsEqual,
   getAllFolderIds,
+  resolveExcludedFolderIds,
 } from '../src/inventory';
 import { describeWarnings, formatSeconds } from '../src/result';
 import {
@@ -87,8 +88,8 @@ function stubExport(files: Array<{ path: string; content: string }>): void {
 }
 
 function setData(options: {
-  notes?: Array<{ id: string; updated_time: number }>;
-  folders?: Array<{ id: string; updated_time?: number }>;
+  notes?: Array<{ id: string; updated_time: number; parent_id?: string }>;
+  folders?: Array<{ id: string; updated_time?: number; parent_id?: string; title?: string }>;
   resources?: Array<{ id: string; updated_time: number }>;
   tags?: Array<{ id: string; updated_time?: number }>;
   /** Tag id → ids of the notes carrying that tag. */
@@ -472,6 +473,38 @@ describe('relative backup directory', () => {
 });
 
 describe('runBackup — setup failures', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('refuses when free space is below the minFreeSpaceMb setting', async () => {
+    vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const MIB = 1024 * 1024;
+    vi.spyOn(fs, 'statfs').mockImplementation((async () => ({
+      bsize: 1,
+      bavail: 500 * MIB,
+    })) as unknown as typeof fs.statfs);
+
+    // 500 MiB free: fine for a 100 MiB minimum, not for 600 MiB.
+    setSettings({ [SETTING_KEYS.minFreeSpaceMb]: 600 });
+    await expect(run()).rejects.toThrow(/Not enough free disk space/);
+
+    setSettings({ [SETTING_KEYS.minFreeSpaceMb]: 100 });
+    await expect(run()).resolves.toMatchObject({ status: 'success' });
+  });
+
+  it('uses the 1 GiB default when the setting is unset', async () => {
+    vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const MIB = 1024 * 1024;
+    vi.spyOn(fs, 'statfs').mockImplementation((async () => ({
+      bsize: 1,
+      bavail: 900 * MIB,
+    })) as unknown as typeof fs.statfs);
+    await expect(run()).rejects.toThrow(/Not enough free disk space/);
+  });
+
   it('records a disk-space failure before the lock is taken', async () => {
     vi.spyOn(logger, 'error').mockImplementation(() => undefined);
     await expect(run({ minFreeBytes: Number.MAX_SAFE_INTEGER })).rejects.toThrow(
@@ -609,6 +642,131 @@ describe('getChangeFingerprint', () => {
     const fingerprint = await getChangeFingerprint();
     expect(fingerprint.noteCount).toBe(5);
     expect(fingerprint.maxNoteUpdatedTime).toBe(5);
+  });
+});
+
+describe('excluded notebooks', () => {
+  const folders = [
+    { id: 'work', title: 'Work', parent_id: '' },
+    { id: 'archive', title: 'Archive', parent_id: 'work' },
+    { id: 'old', title: 'Old', parent_id: 'archive' },
+    { id: 'scratch', title: 'Scratch', parent_id: '' },
+    { id: 'archive2', title: 'Archive', parent_id: 'scratch' },
+  ];
+
+  it('resolves titles, paths and sub-notebooks, ignoring case', () => {
+    const ids = (excluded: string[]) =>
+      [
+        ...resolveExcludedFolderIds(
+          folders.map((f) => ({ id: f.id, title: f.title, parentId: f.parent_id })),
+          excluded,
+        ),
+      ].sort();
+    expect(ids([])).toEqual([]);
+    expect(ids(['scratch'])).toEqual(['archive2', 'scratch']);
+    expect(ids(['WORK/archive'])).toEqual(['archive', 'old']);
+    // A bare title matches wherever it sits in the tree.
+    expect(ids(['Archive'])).toEqual(['archive', 'archive2', 'old']);
+    expect(ids(['Nope'])).toEqual([]);
+  });
+
+  it('leaves excluded notebooks out of the export list', async () => {
+    setData({ folders });
+    await expect(getAllFolderIds(['Scratch', 'Work/Archive'])).resolves.toEqual(['work']);
+    await expect(getAllFolderIds()).resolves.toHaveLength(5);
+  });
+
+  it('ignores excluded notes and notebooks in the fingerprint and counts', async () => {
+    const notes = [
+      { id: 'n1', updated_time: 10, parent_id: 'work' },
+      { id: 'n2', updated_time: 99, parent_id: 'scratch' },
+    ];
+    setData({ folders, notes, tags: [{ id: 't1' }], noteTags: { t1: ['n1', 'n2'] } });
+    const before = await collectVaultInventory({ excludedNotebooks: ['Scratch'] });
+    expect(before.noteIds).toEqual(['n1']);
+    expect(before.fingerprint.noteCount).toBe(1);
+    expect(before.fingerprint.maxNoteUpdatedTime).toBe(10);
+    expect(before.resourceCount).toBeNull();
+
+    // Editing a note in the excluded notebook changes nothing.
+    setData({
+      folders,
+      notes: [notes[0], { ...notes[1], updated_time: 500 }],
+      tags: [{ id: 't1' }],
+      noteTags: { t1: ['n1', 'n2'] },
+    });
+    const after = await collectVaultInventory({ excludedNotebooks: ['Scratch'] });
+    expect(fingerprintsEqual(before.fingerprint, after.fingerprint)).toBe(true);
+
+    // Without the exclusion it does.
+    const all = await collectVaultInventory();
+    expect(all.noteIds).toEqual(['n1', 'n2']);
+    expect(all.resourceCount).toBe(0);
+    expect(fingerprintsEqual(before.fingerprint, all.fingerprint)).toBe(false);
+  });
+
+  it('does not warn about excluded notes or attachments missing from the export', async () => {
+    setData({
+      folders,
+      notes: [
+        { id: 'n1', updated_time: 10, parent_id: 'work' },
+        { id: 'n2', updated_time: 10, parent_id: 'scratch' },
+      ],
+      resources: [{ id: 'r1', updated_time: 1 }],
+    });
+    setSettings({ [SETTING_KEYS.excludedNotebooks]: 'Scratch' });
+    const exportedIds: unknown[] = [];
+    mockState.commandHandlers.exportFolders = async (ids, _format, target) => {
+      exportedIds.push(ids);
+      const dir = String(target);
+      await fs.mkdir(dir, { recursive: true });
+      for (const name of ['n1', 'work', 'archive', 'old']) {
+        await fs.writeFile(path.join(dir, `${name}.md`), name);
+      }
+    };
+
+    const result = await run();
+
+    expect(exportedIds).toEqual([['work', 'archive', 'old']]);
+    expect(result.status).toBe('success');
+    expect(result.warnings).toEqual([]);
+  });
+});
+
+describe('excluded notebooks inside a kept notebook', () => {
+  const folders = [
+    { id: 'work', title: 'Work', parent_id: '' },
+    { id: 'archive', title: 'Archive', parent_id: 'work' },
+  ];
+
+  it('removes them from the export, since Joplin exports every sub-notebook', async () => {
+    setData({
+      folders,
+      notes: [
+        { id: 'n1', updated_time: 1, parent_id: 'work' },
+        { id: 'n2', updated_time: 1, parent_id: 'archive' },
+      ],
+    });
+    setSettings({ [SETTING_KEYS.excludedNotebooks]: 'Work / Archive' });
+    // The stub exports the whole tree under "work", as Joplin does.
+    stubExport(['work', 'archive', 'n1', 'n2'].map((id) => ({ path: `${id}.md`, content: id })));
+
+    const result = await run();
+
+    expect(result.status).toBe('success');
+    expect(result.warnings).toEqual([]);
+    const manifest = await readManifest(result.snapshotDir as string);
+    expect(manifest?.files.map((f) => f.path).sort()).toEqual(['n1.md', 'work.md']);
+  });
+
+  it('warns about an entry that matches no notebook, and keeps checking attachments', async () => {
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    setData({ folders, resources: [{ id: 'r1', updated_time: 1 }] });
+    const inventory = await collectVaultInventory({ excludedNotebooks: ['Scrach'] });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('"Scrach"'));
+    expect(inventory.resourceCount).toBe(1);
+    expect(inventory.excludedItemIds).toEqual([]);
+    warn.mockRestore();
   });
 });
 

@@ -22,8 +22,18 @@ export interface VaultInventory {
   fingerprint: ChangeFingerprint;
   /** Ids of every note in the database. */
   noteIds: string[];
-  /** Number of resources in the database. */
-  resourceCount: number;
+  /**
+   * Number of resources in the database, or `null` when notebooks are
+   * excluded: a resource's notebook is not known, so it cannot be told
+   * whether the exporter was meant to leave it out.
+   */
+  resourceCount: number | null;
+  /**
+   * Ids of the notebooks and notes left out of the backup. Joplin exports
+   * every sub-notebook of a notebook it is given, so these files are removed
+   * from the export afterwards.
+   */
+  excludedItemIds: string[];
 }
 
 export interface VaultInventoryOptions {
@@ -33,6 +43,12 @@ export interface VaultInventoryOptions {
    * can leave them out.
    */
   includeNoteTags?: boolean;
+  /**
+   * Notebooks left out of the backup (see the `excludedNotebooks` setting). Their
+   * notes, and the notebooks themselves, do not count towards the inventory,
+   * so changes there neither trigger a backup nor read as missing from it.
+   */
+  excludedNotebooks?: readonly string[];
 }
 
 export interface CompletenessCheckInput {
@@ -102,17 +118,99 @@ export function digestPairs(pairs: Array<readonly [string, string]>): string {
   return hash.digest('hex');
 }
 
+interface FolderInfo {
+  id: string;
+  parentId: string;
+  title: string;
+}
+
+async function readFolders(): Promise<FolderInfo[]> {
+  const folders: FolderInfo[] = [];
+  await paginate('folders', ['id', 'parent_id', 'title'], (folder) => {
+    if (typeof folder.id !== 'string') return;
+    folders.push({
+      id: folder.id,
+      parentId: typeof folder.parent_id === 'string' ? folder.parent_id : '',
+      title: typeof folder.title === 'string' ? folder.title : '',
+    });
+  });
+  return folders;
+}
+
+/** Case-insensitive form of an excluded-notebook entry, with spaces around each path segment dropped. */
+function normalizeNotebookEntry(entry: string): string {
+  return entry
+    .split('/')
+    .map((part) => part.trim())
+    .join('/')
+    .toLowerCase();
+}
+
+/**
+ * Ids of the notebooks named by `excluded`, and of everything inside them.
+ *
+ * An entry matches a notebook by title (`Scratch`), or by its path from the
+ * top when it contains a slash (`Work/Archive`), ignoring case. A notebook
+ * matched by title anywhere in the tree is excluded together with its
+ * sub-notebooks.
+ */
+export function resolveExcludedFolderIds(
+  folders: readonly FolderInfo[],
+  excluded: readonly string[],
+): Set<string> {
+  const result = new Set<string>();
+  if (excluded.length === 0) return result;
+
+  const wanted = new Set(excluded.map(normalizeNotebookEntry));
+  const byId = new Map(folders.map((folder) => [folder.id, folder]));
+
+  const pathOf = (folder: FolderInfo): string => {
+    const titles: string[] = [];
+    const seen = new Set<string>();
+    for (let cur: FolderInfo | undefined = folder; cur && !seen.has(cur.id);) {
+      seen.add(cur.id);
+      titles.unshift(cur.title);
+      cur = byId.get(cur.parentId);
+    }
+    return titles
+      .map((title) => title.trim())
+      .join('/')
+      .toLowerCase();
+  };
+
+  const roots = folders.filter(
+    (folder) => wanted.has(folder.title.trim().toLowerCase()) || wanted.has(pathOf(folder)),
+  );
+  for (const root of roots) result.add(root.id);
+
+  // Add descendants until nothing changes.
+  for (let grew = true; grew;) {
+    grew = false;
+    for (const folder of folders) {
+      if (!result.has(folder.id) && result.has(folder.parentId)) {
+        result.add(folder.id);
+        grew = true;
+      }
+    }
+  }
+  return result;
+}
+
 /**
  * Read every `id:updated_time` pair of one item type, tracking the newest
- * `updated_time` along the way.
+ * `updated_time` along the way. `skip` drops items (e.g. notes in excluded
+ * notebooks) before they are counted.
  */
 async function readItemTimes(
   resource: string,
   onId?: (id: string) => void,
+  skip?: (item: Record<string, unknown>) => boolean,
+  extraFields: string[] = [],
 ): Promise<{ pairs: Array<[string, string]>; maxUpdatedTime: number }> {
   const pairs: Array<[string, string]> = [];
   let maxUpdatedTime = 0;
-  await paginate(resource, ['id', 'updated_time'], (item) => {
+  await paginate(resource, ['id', 'updated_time', ...extraFields], (item) => {
+    if (skip?.(item)) return;
     const updated = Number(item.updated_time) || 0;
     if (updated > maxUpdatedTime) maxUpdatedTime = updated;
     if (typeof item.id !== 'string') return;
@@ -147,15 +245,43 @@ async function allOrFirstError<T extends readonly unknown[]>(
 export async function collectVaultInventory(
   options: VaultInventoryOptions = {},
 ): Promise<VaultInventory> {
-  const { includeNoteTags = true } = options;
+  const { includeNoteTags = true, excludedNotebooks = [] } = options;
   const noteIds: string[] = [];
+  const keptNoteIds = new Set<string>();
+
+  // The notebook tree is needed first: it decides which notes and notebooks count.
+  const folderList = excludedNotebooks.length > 0 ? await readFolders() : null;
+  const excludedFolderIds = folderList
+    ? resolveExcludedFolderIds(folderList, excludedNotebooks)
+    : new Set<string>();
+  const exclusions = excludedFolderIds.size > 0;
+  const excludedItemIds = [...excludedFolderIds];
+  const unmatched = folderList
+    ? excludedNotebooks.filter((entry) => resolveExcludedFolderIds(folderList, [entry]).size === 0)
+    : [];
+  for (const entry of unmatched) {
+    logger.warn(`No notebook matches "${entry}" in the excluded notebooks setting.`);
+  }
 
   // Independent Data API reads: fetch them together. allSettled, so a failed
   // read does not leave the others paging while `retryTransient` starts over.
   const [notes, resources, folders, tags] = await allOrFirstError([
-    readItemTimes('notes', (id) => noteIds.push(id)),
+    readItemTimes(
+      'notes',
+      (id) => {
+        noteIds.push(id);
+        keptNoteIds.add(id);
+      },
+      (note) => {
+        const excluded =
+          typeof note.parent_id === 'string' && excludedFolderIds.has(note.parent_id);
+        if (excluded && typeof note.id === 'string') excludedItemIds.push(note.id);
+        return excluded;
+      },
+      ['parent_id'],
+    ),
     readItemTimes('resources'),
-    readItemTimes('folders'),
+    readItemTimes('folders', undefined, (folder) => excludedFolderIds.has(String(folder.id))),
     readItemTimes('tags'),
   ]);
 
@@ -165,7 +291,9 @@ export async function collectVaultInventory(
     const perTag = await mapWithConcurrency(tagIds, TAG_QUERY_CONCURRENCY, async (tagId) => {
       const links: Array<[string, string]> = [];
       await paginate(['tags', tagId, 'notes'], ['id'], (note) => {
-        if (typeof note.id === 'string') links.push([tagId, note.id]);
+        if (typeof note.id === 'string' && (!exclusions || keptNoteIds.has(note.id))) {
+          links.push([tagId, note.id]);
+        }
       });
       return links;
     });
@@ -184,16 +312,21 @@ export async function collectVaultInventory(
       noteTagDigest,
     },
     noteIds,
-    resourceCount: resources.pairs.length,
+    resourceCount: exclusions ? null : resources.pairs.length,
+    excludedItemIds,
   };
 }
 
-export async function getAllFolderIds(): Promise<string[]> {
-  const ids: string[] = [];
-  await paginate('folders', ['id'], (folder) => {
-    if (typeof folder.id === 'string') ids.push(folder.id);
-  });
-  return ids;
+/**
+ * Ids of the notebooks to export: every notebook except the excluded ones
+ * (and what is inside them).
+ */
+export async function getAllFolderIds(
+  excludedNotebooks: readonly string[] = [],
+): Promise<string[]> {
+  const folders = await readFolders();
+  const excluded = resolveExcludedFolderIds(folders, excludedNotebooks);
+  return folders.filter((folder) => !excluded.has(folder.id)).map((folder) => folder.id);
 }
 
 /**
@@ -240,7 +373,7 @@ export function checkExportCompleteness(input: CompletenessCheckInput): BackupWa
 
   const resourcePrefix = `${RESOURCES_DIR_NAME}/`;
   const exportedResources = exportedFiles.filter((file) => file.startsWith(resourcePrefix)).length;
-  if (exportedResources < inventory.resourceCount) {
+  if (inventory.resourceCount !== null && exportedResources < inventory.resourceCount) {
     warnings.push({
       kind: 'completeness',
       message:

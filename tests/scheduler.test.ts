@@ -43,6 +43,9 @@ function makeSettings(backupInterval: number, lastBackup = '', backupPath = BACK
     backupInterval,
     onlyOnChange: true,
     stageLocally: false,
+    minFreeSpaceMb: 1024,
+    backupTimeOfDay: '',
+    excludedNotebooks: [],
     lastBackup,
     lastSnapshot: '',
     initializedBackupRoots: [],
@@ -166,6 +169,79 @@ describe('Scheduler.start / stop', () => {
 
     expect(scheduler.isRunning()).toBe(false);
     expect(manual.timers[0].cleared).toBe(true);
+  });
+});
+
+describe('Scheduler — time of day', () => {
+  // Local-time fixtures so the tests hold in any timezone.
+  const at = (hours: number, minutes = 0, day = 2) =>
+    new Date(2026, 0, day, hours, minutes, 0, 0).getTime();
+
+  function setup(now: number) {
+    const manual = createManualTimers();
+    const clock = { now };
+    const scheduler = createScheduler({
+      runBackup: async () => successResult(),
+      setTimeoutFn: manual.setTimeoutFn,
+      clearTimeoutFn: manual.clearTimeoutFn,
+      now: () => clock.now,
+    });
+    return { manual, clock, scheduler };
+  }
+
+  it('waits for the next HH:MM after the last backup', () => {
+    const { manual, scheduler } = setup(at(12));
+    // Backed up at 03:00 today, so the next 02:00 is tomorrow.
+    scheduler.start(24, new Date(at(3)).toISOString(), undefined, '02:00');
+    expect(manual.timers[0].timeout).toBe(at(2, 0, 3) - at(12));
+  });
+
+  it('runs shortly after startup when the daily time passed while Joplin was closed', () => {
+    const { manual, scheduler } = setup(at(12));
+    // Last backup yesterday 03:00; today's 02:00 has passed.
+    scheduler.start(24, new Date(at(3, 0, 1)).toISOString(), undefined, '02:00');
+    expect(manual.timers[0].timeout).toBe(CATCH_UP_GRACE_MS);
+  });
+
+  it('runs shortly after startup when there was never a backup', () => {
+    const { manual, scheduler } = setup(at(12));
+    scheduler.start(24, undefined, undefined, '02:00');
+    expect(manual.timers[0].timeout).toBe(CATCH_UP_GRACE_MS);
+  });
+
+  it('is off when the interval is 0', () => {
+    const { manual, scheduler } = setup(at(12));
+    scheduler.start(0, undefined, undefined, '02:00');
+    expect(manual.timers).toHaveLength(0);
+  });
+
+  it('re-arms for the next day after a successful run', async () => {
+    const { manual, clock, scheduler } = setup(at(12));
+    scheduler.start(24, new Date(at(3, 0, 1)).toISOString(), undefined, '02:00');
+    clock.now = at(12, 0, 2) + CATCH_UP_GRACE_MS;
+    manual.fireAll();
+    await vi.waitFor(() => expect(manual.timers).toHaveLength(2));
+    expect(manual.timers[1].timeout).toBe(at(2, 0, 3) - clock.now);
+  });
+
+  it('applies the setting from init and when it changes', async () => {
+    const manual = createManualTimers();
+    let timeOfDay = '';
+    const lastBackup = new Date(at(3)).toISOString();
+    const scheduler = createScheduler({
+      runBackup: async () => successResult(),
+      setTimeoutFn: manual.setTimeoutFn,
+      clearTimeoutFn: manual.clearTimeoutFn,
+      loadSettings: async () => ({ ...makeSettings(24, lastBackup), backupTimeOfDay: timeOfDay }),
+      now: () => at(12),
+    });
+    await scheduler.init();
+    expect(manual.timers[0].timeout).toBe(15 * HOUR_IN_MS);
+
+    timeOfDay = '23:30';
+    await scheduler.handleSettingsChange([SETTING_KEYS.backupTimeOfDay]);
+    expect(manual.timers[0].cleared).toBe(true);
+    expect(manual.timers[1].timeout).toBe(at(23, 30) - at(12));
   });
 });
 
