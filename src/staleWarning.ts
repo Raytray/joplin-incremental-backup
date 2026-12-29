@@ -76,13 +76,12 @@ export function staleBackupWarning(input: StaleCheckInput): string | null {
   const age = input.now - since;
   if (age < threshold) return null;
 
-  const error = typeof record.error === 'string' && record.error ? record.error : 'unknown error';
   const opening =
     lastSuccess !== null
-      ? `No backup has succeeded for ${formatDays(age)} (last success: ${new Date(lastSuccess).toLocaleString()}).`
+      ? `No backup has succeeded for ${formatDays(age)}.`
       : `No backup has ever succeeded; the first failure was ${formatDays(age)} ago.`;
-  const sentence = /[.!?]$/.test(error) ? error : `${error}.`;
-  return `${opening} Last error: ${sentence} See Tools > Incremental Backup > Show last backup result.`;
+  // The error itself can run to several sentences, too long for a toast.
+  return `${opening} See Tools > Incremental Backup > Show last backup result.`;
 }
 
 /**

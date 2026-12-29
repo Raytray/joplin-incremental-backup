@@ -16,6 +16,7 @@ export const SETTING_KEYS = {
   backupTimeOfDay: 'backupTimeOfDay',
   onlyOnChange: 'onlyOnChange',
   stageLocally: 'stageLocally',
+  automaticBackupNotifications: 'automaticBackupNotifications',
   staleWarningDays: 'staleWarningDays',
   minFreeSpaceMb: 'minFreeSpaceMb',
   excludedNotebooks: 'excludedNotebooks',
@@ -36,6 +37,21 @@ export const DEFAULT_INTERVAL_HOURS = 24;
 export const DEFAULT_STALE_WARNING_DAYS = 3;
 const MAX_STALE_WARNING_DAYS = 365;
 
+/**
+ * Which toasts an automatic backup shows:
+ * - `all`: started, completed, skipped and failed.
+ * - `problems`: only failures and backups that completed with warnings.
+ * - `none`: no toasts (failures are still logged and recorded). The stale-backup
+ *   warning ignores this setting (see `warnIfBackupsStale`).
+ * Manual backups always show all of them.
+ */
+export type NotificationLevel = 'all' | 'problems' | 'none';
+export const DEFAULT_NOTIFICATION_LEVEL: NotificationLevel = 'problems';
+const NOTIFICATION_LEVEL_LABELS: Record<NotificationLevel, string> = {
+  all: 'All',
+  problems: 'Failures and warnings only',
+  none: 'None',
+};
 export const BYTES_PER_MIB = 1024 * 1024;
 /** Default for `minFreeSpaceMb`: the same threshold as `DEFAULT_MIN_FREE_BYTES`. */
 export const DEFAULT_MIN_FREE_SPACE_MB = DEFAULT_MIN_FREE_BYTES / BYTES_PER_MIB;
@@ -55,6 +71,8 @@ export interface Settings {
   onlyOnChange: boolean;
   /** Export to a local folder first and write only new or changed files to the backup directory. */
   stageLocally: boolean;
+  /** Toasts for automatic backups (manual ones show them all). */
+  automaticBackupNotifications: NotificationLevel;
   /** Days without a successful backup before warning; 0 turns the warning off. */
   staleWarningDays: number;
   /** Backups are refused when the backup drive has less than this much free space (MiB). */
@@ -136,6 +154,19 @@ export function buildSettings(): Record<string, SettingItem> {
         'changed files to the backup directory. Saves time and wear on slow or flash backup ' +
         'drives, but needs free local space about the size of the vault. If the local folder ' +
         'cannot be used, the backup is staged on the backup drive as usual.',
+    },
+    [SETTING_KEYS.automaticBackupNotifications]: {
+      value: DEFAULT_NOTIFICATION_LEVEL,
+      type: SettingItemType.String,
+      isEnum: true,
+      options: NOTIFICATION_LEVEL_LABELS,
+      public: true,
+      section: SETTING_SECTION_NAME,
+      label: 'Notifications for automatic backups',
+      description:
+        'Which notifications automatic backups show. Failures are always logged and shown by ' +
+        'Tools > Incremental Backup > Show last backup result. Manual backups always notify, and the ' +
+        'warning that no backup has succeeded for too long has its own setting.',
     },
     [SETTING_KEYS.staleWarningDays]: {
       value: DEFAULT_STALE_WARNING_DAYS,
@@ -279,6 +310,14 @@ export async function registerSettings(): Promise<void> {
   await joplin.settings.registerSection(SETTING_SECTION_NAME, section);
   await joplin.settings.registerSettings({ ...buildSettings(), ...buildRetiredSettings() });
   await clearRetiredSettings();
+}
+
+/** A stored notification level, or the default for anything unknown. */
+export function normalizeNotificationLevel(value: unknown): NotificationLevel {
+  return typeof value === 'string' &&
+    Object.prototype.hasOwnProperty.call(NOTIFICATION_LEVEL_LABELS, value)
+    ? (value as NotificationLevel)
+    : DEFAULT_NOTIFICATION_LEVEL;
 }
 
 /**
@@ -430,6 +469,9 @@ export async function getSettings(): Promise<Settings> {
     backupTimeOfDay: readTimeOfDay(values[SETTING_KEYS.backupTimeOfDay]),
     onlyOnChange: values[SETTING_KEYS.onlyOnChange] !== false,
     stageLocally: values[SETTING_KEYS.stageLocally] === true,
+    automaticBackupNotifications: normalizeNotificationLevel(
+      values[SETTING_KEYS.automaticBackupNotifications],
+    ),
     staleWarningDays: normalizeStaleWarningDays(values[SETTING_KEYS.staleWarningDays]),
     minFreeSpaceMb: normalizeMinFreeSpaceMb(values[SETTING_KEYS.minFreeSpaceMb]),
     excludedNotebooks: parseExcludedNotebooks(values[SETTING_KEYS.excludedNotebooks]),

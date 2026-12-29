@@ -30,6 +30,13 @@ Each snapshot is a complete, self-contained copy of your data. Consecutive snaps
    - **Backup interval (hours)** — `0` disables automatic backups.
    - **Snapshots to keep** — oldest snapshots beyond this count are pruned.
    - **Skip if nothing changed** — on by default.
+   - **Notifications for automatic backups** — which toasts scheduled backups show:
+     - **All**: started, completed and skipped runs, and failures.
+     - **Failures and warnings only** (the default): failures, and backups that completed with warnings.
+     - **None**: no toasts from the backups themselves. Failures are still logged and shown by **Show last backup result**.
+
+     Manual backups always show their toasts and a dialog. The [failure warning](#failure-warnings) is shown whatever this is set to; its own setting turns it off.
+
    - **Warn when no backup has succeeded for (days)** — default 3. See [Failure warnings](#failure-warnings).
    - **Stage the export on this computer** (Advanced) — off by default. See [Local staging](#local-staging).
    - **Minimum free space on the backup drive (MB)** (Advanced) — default 1024. A backup is refused when the drive has less free space; `0` turns the check off.
@@ -90,11 +97,11 @@ When Joplin starts, the plugin checks when the last successful backup finished:
 
 If strict 24 h spacing matters more than avoiding an export at launch, this is a one-line change in `src/scheduler.ts` (replace the "next interval boundary" branch with `now + intervalMs`).
 
-After a successful backup, the next one is scheduled exactly one interval later. After a failed backup, the next attempt is scheduled sooner than a full interval, backing off while failures repeat: 5 minutes, then 15 minutes, then 1 hour, then the regular interval (never longer than the interval). Retries after a failure run quietly: only the first failure in a row shows toasts, and later ones are logged and recorded in **Show last backup result**. A successful backup (including a manual one) or a change to the backup directory or interval starts over. If another backup is already running, the scheduled one is retried after 5 minutes and does not count as a failure.
+After a successful backup, the next one is scheduled exactly one interval later. After a failed backup, the next attempt is scheduled sooner than a full interval, backing off while failures repeat: 5 minutes, then 15 minutes, then 1 hour, then the regular interval (never longer than the interval). Retries after a failure run quietly: only the first failure in a row shows toasts (if **Notifications for automatic backups** allows failure toasts), and later ones are logged and recorded in **Show last backup result**. A successful backup (including a manual one) or a change to the backup directory or interval starts over. If another backup is already running, the scheduled one is retried after 5 minutes and does not count as a failure.
 
 ### Failure warnings
 
-Because retries after a failure are quiet, a backup that stays broken (an unplugged drive, a full disk, lost permissions) would otherwise show one toast and then nothing. So after a failed automatic backup that follows another failure (the first one shows its own toast, and may be a passing problem), the plugin checks how long it has been since the last successful one. Once that is longer than **Warn when no backup has succeeded for (days)**, it shows a warning toast with the date of the last success and the last error. If no backup has ever succeeded, it counts from the first failure in the current run of failures instead.
+Because retries after a failure are quiet, a backup that stays broken (an unplugged drive, a full disk, lost permissions) would otherwise show one toast and then nothing. So after a failed automatic backup that follows another failure (the first one shows its own toast, and may be a passing problem), the plugin checks how long it has been since the last successful one. Once that is longer than **Warn when no backup has succeeded for (days)**, it shows a warning toast saying how long that has been; **Show last backup result** has the error. If no backup has ever succeeded, it counts from the first failure in the current run of failures instead.
 
 - The warning is shown at most once a day, across restarts.
 - It never fires sooner than three backup intervals, so a weekly schedule isn't flagged after three days.

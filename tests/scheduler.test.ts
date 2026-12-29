@@ -43,6 +43,7 @@ function makeSettings(backupInterval: number, lastBackup = '', backupPath = BACK
     backupInterval,
     onlyOnChange: true,
     stageLocally: false,
+    automaticBackupNotifications: 'problems',
     minFreeSpaceMb: 1024,
     backupTimeOfDay: '',
     excludedNotebooks: [],
@@ -782,6 +783,7 @@ describe('Scheduler — another backup ran since the timer was armed', () => {
 
     expect(runBackupFn).toHaveBeenCalledTimes(1);
     expect(runBackupFn.mock.calls[0][0]).toEqual({
+      automatic: true,
       quiet: false,
       skipIfBackedUpAfter: Date.parse(lastBackup),
     });
@@ -803,6 +805,7 @@ describe('Scheduler — another backup ran since the timer was armed', () => {
     await flushEventLoop();
 
     expect(runBackupFn.mock.calls[0][0]).toEqual({
+      automatic: true,
       quiet: false,
       skipIfBackedUpAfter: Number.NEGATIVE_INFINITY,
     });
@@ -830,6 +833,7 @@ describe('Scheduler — another backup ran since the timer was armed', () => {
 
     expect(runBackupFn).toHaveBeenCalledTimes(1);
     expect(runBackupFn.mock.calls[0][0]).toEqual({
+      automatic: true,
       quiet: false,
       skipIfBackedUpAfter: Number.NEGATIVE_INFINITY,
     });
@@ -861,7 +865,11 @@ describe('Scheduler — another backup ran since the timer was armed', () => {
     await flushEventLoop();
 
     expect(runBackupFn).toHaveBeenCalledTimes(2);
-    expect(runBackupFn.mock.calls[1][0]).toEqual({ quiet: false, skipIfBackedUpAfter: NOW });
+    expect(runBackupFn.mock.calls[1][0]).toEqual({
+      automatic: true,
+      quiet: false,
+      skipIfBackedUpAfter: NOW,
+    });
   });
 
   it('runs when lastBackup is in the future (clock corrected backwards)', async () => {

@@ -295,6 +295,7 @@ export class Scheduler {
     try {
       const result = await this.runBackup({
         ...options,
+        automatic: true,
         quiet: options?.quiet ?? this.consecutiveFailures > 0,
       });
       return { kind: 'ok', result };

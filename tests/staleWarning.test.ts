@@ -58,8 +58,10 @@ describe('staleThresholdMs', () => {
 describe('staleBackupWarning', () => {
   it('warns when backups keep failing and the last success is older than the threshold', () => {
     const message = staleBackupWarning(input());
-    expect(message).toContain('No backup has succeeded for 4 days');
-    expect(message).toContain('drive missing');
+    // Short enough for a toast: the error itself is left to "Show last backup result".
+    expect(message).toBe(
+      'No backup has succeeded for 4 days. See Tools > Incremental Backup > Show last backup result.',
+    );
   });
 
   it('does not warn before the threshold', () => {
@@ -87,8 +89,9 @@ describe('staleBackupWarning', () => {
     const message = staleBackupWarning(
       input({ lastBackup: '', lastBackupResultJson: failedRecord('boom', since) }),
     );
-    expect(message).toContain('No backup has ever succeeded; the first failure was 5 days ago.');
-    expect(message).toContain('boom');
+    expect(message).toBe(
+      'No backup has ever succeeded; the first failure was 5 days ago. See Tools > Incremental Backup > Show last backup result.',
+    );
 
     expect(
       staleBackupWarning(
@@ -100,16 +103,10 @@ describe('staleBackupWarning', () => {
     ).toBeNull();
   });
 
-  it('ends the error before the next sentence, without doubling a period', () => {
-    expect(staleBackupWarning(input())).toContain('Last error: drive missing. See Tools');
-    const dotted = input({ lastBackupResultJson: failedRecord('Disk is full.') });
-    expect(staleBackupWarning(dotted)).toContain('Last error: Disk is full. See Tools');
-  });
-
   it('says "1 day", not "1 days"', () => {
     const lastBackup = new Date(NOW - 30 * HOUR).toISOString();
     const message = staleBackupWarning(input({ warningDays: 1, intervalMs: HOUR, lastBackup }));
-    expect(message).toContain('for 1 day (');
+    expect(message).toContain('for 1 day.');
   });
 
   it('waits for a second failure, counted from the record so it survives restarts', () => {
@@ -161,6 +158,12 @@ describe('warnIfBackupsStale', () => {
     expect(mockState.showToastCalls[0]).toMatchObject({ type: ToastType.Error });
     expect(mockState.showToastCalls[0].message).toContain('No backup has succeeded');
     expect(mockState.values[SETTING_KEYS.lastStaleWarning]).toBe(new Date(NOW).toISOString());
+  });
+
+  it('shows even when notifications for automatic backups are off', async () => {
+    mockState.values[SETTING_KEYS.automaticBackupNotifications] = 'none';
+    await warnIfBackupsStale(DAY, NOW);
+    expect(mockState.showToastCalls).toHaveLength(1);
   });
 
   it('does not count a warning that could not be shown', async () => {

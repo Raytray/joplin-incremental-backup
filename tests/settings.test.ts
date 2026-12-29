@@ -56,6 +56,7 @@ describe('getSettings', () => {
       backupTimeOfDay: '02:30',
       onlyOnChange: false,
       stageLocally: true,
+      automaticBackupNotifications: 'problems',
       minFreeSpaceMb: 256,
       excludedNotebooks: ['Scratch', 'Work/Archive'],
       lastBackup: '2026-01-01T00:00:00.000Z',

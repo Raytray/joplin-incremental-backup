@@ -66,7 +66,7 @@ import {
   resolveUniqueSnapshotName,
   snapshotDirPath,
 } from './snapshots';
-import type { Settings } from './settings';
+import type { NotificationLevel, Settings } from './settings';
 
 /**
  * Folder under the plugin's data directory that holds local staging
@@ -170,6 +170,11 @@ export interface BackupOptions {
    * logged and recorded as the last backup result, and a success still toasts.
    */
   quiet?: boolean;
+  /**
+   * The run was started by the scheduler, so the "Notifications for automatic
+   * backups" setting decides which toasts it shows. Manual runs show them all.
+   */
+  automatic?: boolean;
 }
 
 interface ResolvedContext {
@@ -186,6 +191,15 @@ interface ResolvedContext {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/**
+ * Whether a toast may be shown at `level`: `problem` toasts (failures,
+ * warnings) unless notifications are off, `routine` ones (started, completed,
+ * skipped) only when all are on.
+ */
+function toastAllowed(kind: 'routine' | 'problem', level: NotificationLevel): boolean {
+  return level === 'all' || (level === 'problems' && kind === 'problem');
+}
 
 /** Show a toast without waiting for it; one that fails to show is ignored. */
 function toast(options: Parameters<typeof joplin.views.dialogs.showToast>[0]): void {
@@ -296,8 +310,7 @@ async function prepareLocalStaging(
   }
 }
 
-async function resolveContext(options: BackupOptions): Promise<ResolvedContext> {
-  const settings = await getSettings();
+function resolveContext(options: BackupOptions, settings: Settings): ResolvedContext {
   const backupRoot = configuredBackupRoot(settings, options);
 
   return {
@@ -449,10 +462,16 @@ function supersededResult(supersededBy: number): BackupResult {
 
 export async function runBackup(options: BackupOptions = {}): Promise<BackupResult> {
   const startTime = Date.now();
+  // Until the settings are read (and if they cannot be), toast as for a manual run.
+  let level: NotificationLevel = 'all';
+  const failureToast = () => !options.quiet && toastAllowed('problem', level);
 
   let context: ResolvedContext;
   try {
-    context = await resolveContext(options);
+    const settings = await getSettings();
+    // Before anything that can fail, so a setup failure respects the level too.
+    if (options.automatic) level = settings.automaticBackupNotifications;
+    context = resolveContext(options, settings);
     await prepareBackupRoot(
       context.backupRoot,
       context.settings.initializedBackupRoots,
@@ -472,7 +491,7 @@ export async function runBackup(options: BackupOptions = {}): Promise<BackupResu
     // Setup failures (no/invalid directory, low disk space) are recorded like
     // any other failed run. Lock contention below is not: it means another
     // run is in progress and will record its own result.
-    await recordFailure(startTime, options.now ?? new Date(), error, !options.quiet);
+    await recordFailure(startTime, options.now ?? new Date(), error, failureToast());
     throw error;
   }
   const { settings, backupRoot, lockPath, activeDir } = context;
@@ -483,7 +502,7 @@ export async function runBackup(options: BackupOptions = {}): Promise<BackupResu
     // Contention is not a failure: the run holding the lock records its own
     // result. Anything else (e.g. a read-only drive) is.
     if (!(error instanceof LockError)) {
-      await recordFailure(startTime, options.now ?? new Date(), error, !options.quiet);
+      await recordFailure(startTime, options.now ?? new Date(), error, failureToast());
     }
     throw error;
   }
@@ -496,7 +515,9 @@ export async function runBackup(options: BackupOptions = {}): Promise<BackupResu
     if (supersededBy !== null) return supersededResult(supersededBy);
 
     logger.info('Starting backup run...');
-    if (!options.quiet) toast({ message: 'Backup started…', type: ToastType.Info });
+    if (!options.quiet && toastAllowed('routine', level)) {
+      toast({ message: 'Backup started…', type: ToastType.Info });
+    }
 
     const lastSnapshotName = await resolveLastSnapshot(
       backupRoot,
@@ -539,7 +560,9 @@ export async function runBackup(options: BackupOptions = {}): Promise<BackupResu
         changes,
         message: 'No changes detected; backup skipped.',
       };
-      toast({ message: `Backup skipped (no changes) in ${duration}.`, type: ToastType.Info });
+      if (toastAllowed('routine', level)) {
+        toast({ message: `Backup skipped (no changes) in ${duration}.`, type: ToastType.Info });
+      }
       await persistResult(`Skipped (no changes) at ${nowIso} — ${duration}`, {
         status: 'skipped',
         startedAt: new Date(startTime).toISOString(),
@@ -783,17 +806,21 @@ export async function runBackup(options: BackupOptions = {}): Promise<BackupResu
         (dedupResult.failed ? `, ${dedupResult.failed} failed` : '') +
         (warnings.length ? `, ${warnings.length} warning(s)` : ''),
     );
-    toast({
-      message:
-        `Backup complete in ${duration}: ${manifest.fileCount} files ` +
-        `(${formatChangeCounts(changes)}).`,
-      type: ToastType.Success,
-      duration: 6000,
-    });
+    const hasWarnings = warnings.length > 0;
+    if (toastAllowed(hasWarnings ? 'problem' : 'routine', level)) {
+      toast({
+        message:
+          `Backup complete in ${duration}: ${manifest.fileCount} files ` +
+          `(${formatChangeCounts(changes)}).` +
+          (hasWarnings ? ` ${warnings.length} warning(s): see Show last backup result.` : ''),
+        type: hasWarnings ? ToastType.Info : ToastType.Success,
+        duration: 6000,
+      });
+    }
 
     return result;
   } catch (error) {
-    await recordFailure(startTime, options.now ?? new Date(), error, !options.quiet);
+    await recordFailure(startTime, options.now ?? new Date(), error, failureToast());
     throw error;
   } finally {
     heartbeat.stop();

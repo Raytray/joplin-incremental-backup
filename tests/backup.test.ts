@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ToastType } from '../api/types';
 
 vi.mock('fs/promises', async () => {
   const memfs = await import('memfs');
@@ -49,7 +50,12 @@ import { mockState, resetMockJoplin } from '../src/__mocks__/joplin';
 /** The fingerprint part of the inventory. */
 const getChangeFingerprint = async (options?: Parameters<typeof collectVaultInventory>[0]) =>
   (await collectVaultInventory(options)).fingerprint;
-import { MISSING_BACKUP_PATH_MESSAGE, SETTING_KEYS, SETTING_SECTION_NAME } from '../src/settings';
+import {
+  buildSettings,
+  MISSING_BACKUP_PATH_MESSAGE,
+  SETTING_KEYS,
+  SETTING_SECTION_NAME,
+} from '../src/settings';
 
 const BACKUP_ROOT = '/backups';
 const PROFILE = 'default';
@@ -1364,6 +1370,102 @@ describe('runBackup — success bookkeeping', () => {
     } finally {
       info.mockRestore();
     }
+  });
+});
+
+describe('runBackup — notifications for automatic backups', () => {
+  const setLevel = (level: string) => {
+    mockState.values[SETTING_KEYS.automaticBackupNotifications] = level;
+  };
+  /** One note in the database that the export leaves out: a completeness warning. */
+  const withWarning = () =>
+    setData({
+      notes: [
+        { id: 'n1', updated_time: 1000 },
+        { id: 'n2', updated_time: 1000 },
+      ],
+      folders: [],
+    });
+
+  it('defaults to failures and warnings only', () => {
+    expect(buildSettings()[SETTING_KEYS.automaticBackupNotifications].value).toBe('problems');
+  });
+
+  it('shows every toast on "all", as before', async () => {
+    setLevel('all');
+    await run({ automatic: true });
+    expect(mockState.toastMessages[0]).toBe('Backup started…');
+    expect(mockState.toastMessages[1]).toMatch(/^Backup complete/);
+
+    mockState.toastMessages.length = 0;
+    expect((await run({ automatic: true })).status).toBe('skipped');
+    expect(mockState.toastMessages).toEqual([
+      'Backup started…',
+      expect.stringMatching(/^Backup skipped/),
+    ]);
+  });
+
+  it('shows no routine toasts on "problems"', async () => {
+    setLevel('problems');
+    await run({ automatic: true });
+    await run({ automatic: true }); // skipped: nothing changed
+    expect(mockState.toastMessages).toEqual([]);
+  });
+
+  it('shows a warning toast for a backup with warnings on "problems"', async () => {
+    setLevel('problems');
+    withWarning();
+    const result = await run({ automatic: true });
+    expect(result.warnings).not.toEqual([]);
+    expect(mockState.toastMessages).toEqual([expect.stringMatching(/^Backup complete.*warning/)]);
+    // Not styled as a routine success: it is only shown because something is wrong.
+    expect(mockState.toasts[0].type).not.toBe(ToastType.Success);
+  });
+
+  it('shows no failure toast on "none" when the backup directory is unusable', async () => {
+    vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    setLevel('none');
+    mockState.values[SETTING_KEYS.backupPath] = '';
+    await expect(runBackup({ automatic: true })).rejects.toThrow(MISSING_BACKUP_PATH_MESSAGE);
+    expect(mockState.toastMessages).toEqual([]);
+  });
+
+  it('shows the failure toast on "problems"', async () => {
+    setLevel('problems');
+    stubExport([]);
+    await expect(run({ automatic: true })).rejects.toThrow(/no files/);
+    expect(mockState.toastMessages).toEqual([expect.stringMatching(/^Backup failed/)]);
+  });
+
+  it('keeps quiet retries quiet on "problems"', async () => {
+    setLevel('problems');
+    stubExport([]);
+    await expect(run({ automatic: true, quiet: true })).rejects.toThrow(/no files/);
+    expect(mockState.toastMessages).toEqual([]);
+  });
+
+  it('shows nothing on "none", but still records the result', async () => {
+    setLevel('none');
+    withWarning();
+    await run({ automatic: true });
+    stubExport([]);
+    mockState.values[SETTING_KEYS.onlyOnChange] = false;
+    await expect(run({ automatic: true })).rejects.toThrow(/no files/);
+    expect(mockState.toastMessages).toEqual([]);
+    expect(String(mockState.values[SETTING_KEYS.lastBackupResult])).toMatch(/failed/);
+  });
+
+  it('ignores the setting for manual backups', async () => {
+    setLevel('none');
+    await run();
+    expect(mockState.toastMessages[0]).toBe('Backup started…');
+    expect(mockState.toastMessages[1]).toMatch(/^Backup complete/);
+  });
+
+  it('treats an unknown value as the default', async () => {
+    setLevel('bogus');
+    await run({ automatic: true });
+    expect(mockState.toastMessages).toEqual([]);
   });
 });
 
