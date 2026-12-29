@@ -4,6 +4,10 @@
 
 Only the latest release gets security fixes. Update the plugin from Joplin's plugin manager before reporting.
 
+## Backups are not encrypted
+
+Snapshots are stored in plain text, even for profiles that use end-to-end encryption. This is expected behaviour: see [Backups are not encrypted](./README.md#backups-are-not-encrypted) for how to protect them.
+
 ## Reporting a vulnerability
 
 Please report security problems privately through GitHub: go to the [Security tab](https://github.com/Raytray/joplin-incremental-backup/security) and choose **Report a vulnerability**. Don't open a public issue.

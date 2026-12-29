@@ -4,7 +4,9 @@ A Joplin desktop plugin that creates **deduplicated incremental snapshots** of y
 
 Each snapshot is a complete, self-contained copy of your data. Consecutive snapshots share unchanged files via hardlinks (rsnapshot-style), so storing dozens of snapshots costs only a fraction of the space of full copies. If hardlinks aren't supported on your backup drive (e.g. some network shares or FAT/exFAT drives), the plugin transparently falls back to plain copies.
 
-> **Status:** in development. The plugin requires Joplin 3.2.11+ and desktop only — Joplin's mobile apps do not support plugins.
+> **Requirements:** Joplin desktop 3.2.11 or later. Joplin's mobile apps do not support plugins.
+
+> **Backups are not encrypted**, even if your Joplin profile uses end-to-end encryption. See [Backups are not encrypted](#backups-are-not-encrypted).
 
 ## What it does
 
@@ -16,20 +18,26 @@ Each snapshot is a complete, self-contained copy of your data. Consecutive snaps
 - **Integrity verification** — every snapshot includes a `manifest.json` with the size and SHA-256 hash of every file. A verify command re-checks the whole snapshot and reports any missing or corrupted files, and warns about files the manifest doesn't list. While a verification runs, backups can still run, but retention pruning skips the snapshot being verified (it is pruned by a later run instead). A verification started while a backup is running says so and asks to be run again once it finishes.
 - **Crash-safe** — each backup run stages its files in a unique temporary directory (e.g. `_joplin_active_20261021T090000_12345_abcdef`) that is atomically renamed into place when complete. An exclusive lock prevents overlapping runs; the lock's mtime is refreshed periodically so a long export is never mistaken for an abandoned one. Stale locks are recovered atomically (rename-steal), and leftover staging data is cleaned up on startup unless another backup holds a fresh lock.
 - **Optional local staging** — with **Stage the export on this computer** on (under Advanced), the export goes to a temporary folder in the Joplin profile instead of the backup drive. Unchanged files are then hardlinked from the previous snapshot and only new or changed files are copied to the drive, so a daily backup of a large vault writes only what changed. See [Local staging](#local-staging).
-- **Disk-space pre-flight** — checks available space before starting a backup and aborts the run if the backup drive is below the minimum free-space threshold (1 GiB by default, adjustable with **Minimum free space** under Advanced), so a full disk can't produce a truncated snapshot. (If free space can't be measured on a platform, the backup proceeds with a warning.)
+- **Disk-space pre-flight** — checks available space before starting a backup and aborts the run if the backup drive is below the minimum free-space threshold (1 GiB by default, adjustable with **Minimum free space on the backup drive (MB)** under Advanced), so a full disk can't produce a truncated snapshot. (If free space can't be measured on a platform, the backup proceeds with a warning.)
 - **Export warnings surfaced** — if Joplin's exporter skips any item (e.g. still-encrypted notes), the warnings are logged and shown in the backup dialog so an incomplete snapshot isn't mistaken for a complete one.
 - **Export completeness check** — after each export, the plugin compares the note/folder/resource counts from Joplin's database against the exported files. Missing items (often due to still-encrypted content) are reported as warnings.
 - **Copy-mode warning** — if a previous snapshot exists but the filesystem doesn't support hardlinks (so every file had to be copied), a warning is shown so you know each snapshot consumes the full vault size.
 - **Durable metadata** — `manifest.json` and `latest.txt` are fsynced before and after the atomic rename, and a best-effort directory fsync is attempted so a power cut can't corrupt the snapshot index. Exported files themselves are left to OS writeback; fsyncing 20 k files per backup would be prohibitive.
 
+## Backups are not encrypted
+
+Snapshots are Raw exports: notes are plain-text Markdown and attachments are ordinary files. This is true **even when your profile uses Joplin's end-to-end encryption**. E2EE protects what Joplin syncs, not what this plugin writes, and the export needs your items decrypted (see [Encrypted items](#encrypted-items)). Anyone who can read the backup directory can read your notes.
+
+To protect them, put the backup directory on an encrypted volume, such as BitLocker (Windows), FileVault or encrypted APFS (macOS), LUKS (Linux) or VeraCrypt. Hardlink deduplication works inside an encrypted volume as long as the filesystem in it supports hardlinks (NTFS, APFS and ext4 do; FAT and exFAT don't).
+
 ## How to use
 
 1. Install the plugin and open **Tools > Options > Incremental Backup**.
-2. Set **Backup location** to an absolute path on a local drive (a dedicated external drive or a second partition is ideal — hardlinks don't work across filesystems or on most network shares).
+2. Set **Backup directory** to an absolute path on a local drive (a dedicated external drive or a second partition is ideal — hardlinks don't work across filesystems or on most network shares). [Backups are not encrypted](#backups-are-not-encrypted), so prefer an encrypted volume.
 3. Optionally adjust:
-   - **Backup interval (hours)** — `0` disables automatic backups.
-   - **Snapshots to keep** — oldest snapshots beyond this count are pruned.
-   - **Skip if nothing changed** — on by default.
+   - **Auto-backup interval (hours)** — `0` disables automatic backups.
+   - **Snapshots to keep** — oldest snapshots beyond this count are pruned. With the defaults (5 snapshots, a backup every 24 hours) they may only reach back a few days, so raise it if you want a longer history.
+   - **Only back up when something changed** — on by default.
    - **Notifications for automatic backups** — which toasts scheduled backups show:
      - **All**: started, completed and skipped runs, and failures.
      - **Failures and warnings only** (the default): failures, and backups that completed with warnings.
@@ -40,20 +48,20 @@ Each snapshot is a complete, self-contained copy of your data. Consecutive snaps
    - **Warn when no backup has succeeded for (days)** — default 3. See [Failure warnings](#failure-warnings).
    - **Stage the export on this computer** (Advanced) — off by default. See [Local staging](#local-staging).
    - **Minimum free space on the backup drive (MB)** (Advanced) — default 1024. A backup is refused when the drive has less free space; `0` turns the check off.
-   - **Auto-backup time of day** (Advanced) — optional `HH:MM` (24-hour, local). When set, automatic backups run once a day at the first opportunity after that time, including after startup if Joplin was closed then, instead of every N hours. The interval must still be above 0.
+   - **Auto-backup time of day (HH:MM)** (Advanced) — optional, 24-hour local time. When set, automatic backups run once a day at the first opportunity after that time, including after startup if Joplin was closed then, instead of every N hours. The interval must still be above 0.
    - **Notebooks to leave out of backups** (Advanced) — comma-separated notebook names (case-insensitive), or `Parent/Child` paths. Sub-notebooks are left out too, and changes in excluded notebooks don't trigger a backup. Attachments are exported only if a backed-up note uses them (one used only by an excluded sub-notebook of a kept notebook may still be included), and the missing-attachments check is skipped while notebooks are excluded. Entries that match no notebook are logged.
-4. Backups now run automatically on the interval. You can also trigger one any time via **Tools > Create incremental backup**, and check snapshot health via **Tools > Verify incremental backup**.
+4. Backups now run automatically on the interval. You can also trigger one any time via **Tools > Incremental Backup > Create incremental backup**, and check the newest snapshot via **Tools > Incremental Backup > Verify last incremental backup**. **Tools > Incremental Backup > Show last backup result** says how the most recent run went, including any error or warnings.
 
 ### Backup layout
 
 ```
-<backup path>/
+<backup directory>/
 ├── 20261020T143022/              ← snapshot (UTC timestamp)
 │   ├── manifest.json             ← file list with SHA-256 hashes
 │   ├── <note-id>.md              ← one file per note (Raw export format)
 │   ├── resources/
-│   │   └── <resource-id>         ← one file per attached resource
-│   └── ...                       ← plus folders/tags/note-tags as <id>.md
+│   │   └── <resource-id>.<ext>   ← one file per attached resource
+│   └── ...                       ← plus folders/tags/note-tags/attachment details as <id>.md
 ├── 20261021T090000/              ← next snapshot (unchanged files hardlinked)
 ├── _joplin_active_20261021T090000_12345_abcdef/  ← staging dir (only while running)
 ├── latest.txt                    ← name of the newest snapshot
@@ -62,7 +70,7 @@ Each snapshot is a complete, self-contained copy of your data. Consecutive snaps
 └── .verifying.<snapshot>.<id>    ← present only while a snapshot is being verified
 ```
 
-Notes, notebooks, tags and note-tags are each written as a single `<id>.md` file directly in the snapshot root (this mirrors Joplin's Raw export exactly); only attachments live under `resources/`.
+Notes, notebooks, tags, note-tags and attachment details are each written as a single `<id>.md` file directly in the snapshot root (this mirrors Joplin's Raw export exactly); only the attachment files themselves live under `resources/`.
 
 The staging directory is unique per run (embedding the start time, process id, and a random suffix) so two concurrent runs can never write into the same directory. On startup, any leftover staging directories older than the stale-lock threshold are cleaned up — unless another Joplin instance holds a fresh lock, in which case they are left untouched.
 
@@ -124,13 +132,52 @@ If you need full file-level durability, use a filesystem with journaling (ext4, 
 
 ### Restoring a backup
 
-Snapshots are plain Joplin Raw exports, so restoring doesn't require this plugin:
+#### Try Joplin's own recovery first
 
-1. Open Joplin on the machine you want to restore to.
-2. Choose **File > Import > RAW - Joplin Export Directory**.
-3. Select any snapshot folder (e.g. `20261020T143022/`) — its contents are imported as notebooks, notes, tags, and resources.
+It is quicker, and needs no import:
 
-This makes the backups a safe, vendor-independent archive: even without the plugin (or without Joplin itself), your data is readable.
+- **A bad edit:** use the note's history. Click the Information button in the note toolbar, then **Previous versions of this note**. Restoring copies the old version into a notebook called "Restored Notes" and leaves the current note alone. History is viewable on desktop only and is kept for 90 days by default.
+- **A deleted note:** restore it from the **Trash** (right-click > **Restore note**). By default Joplin empties items from the Trash after 90 days.
+
+A snapshot is for what those don't cover: a permanently deleted note, anything older than they keep, note history that was turned off, or an overwritten attachment. Snapshots only reach back as far as **Snapshots to keep** allows.
+
+#### Before you import
+
+Restoring doesn't require this plugin, because snapshots are plain Joplin Raw exports. But **don't import a snapshot into a profile that still has your data**. Joplin's Raw importer gives notes, notebooks and attachments new IDs, so you get a second copy of everything (notebooks arrive as "Work (1)" and so on). Tags with the same name are reused.
+
+Snapshot folders are named with **UTC** timestamps, not local time: `20261020T143022` is 14:30:22 UTC on 20 October 2026. Each one holds what was in Joplin when it was taken. Notes that were in the Trash then, excluded notebooks and note history are not included.
+
+**Work from a copy.** Before restoring, copy what you need (the whole snapshot folder for an import, or single files) somewhere outside the backup directory:
+
+- Backups that run while you are restoring can prune the snapshot you need, including right after you switch profiles.
+- Unchanged files are hardlinked between snapshots, so editing one in place changes it in every snapshot that shares it.
+
+#### Full restore
+
+On a fresh Joplin install with none of your data, skip step 1.
+
+1. In Joplin, choose **File > Switch profile > Create new profile**, and name it. Joplin switches to the new, empty profile.
+2. Choose **File > Import > RAW - Joplin Export Directory** and select your copy of the snapshot folder. Its notebooks, notes, tags and attachments are imported.
+3. Check the result, then use this as your profile from now on.
+4. Set up **Tools > Options > Incremental Backup** again: settings belong to a profile, so this one has no **Backup directory** and takes no backups. Choose a new, empty directory, so new backups don't prune your old snapshots.
+5. If you sync:
+   - If you used end-to-end encryption, **enable it in this profile (Options > Encryption) before the first sync**. A new profile starts with it off and would upload your notes unencrypted.
+   - Use an **empty** sync target. The imported items have new IDs, so syncing them into a target that still holds the old ones duplicates them.
+   - On your other devices, start from a fresh profile (or a fresh install on mobile) and sync it with the new target, for the same reason.
+
+#### Partial restore
+
+- **A note or two:** copy the note's `.md` file out of the snapshot and open it in a text editor. The title is the first line, then the Markdown body, then a block of metadata. See [Finding a note's file](#finding-a-notes-file).
+- **Notebooks, many notes, or attachments and tags that matter:** follow steps 1 and 2 of Full restore. Export just what you need from the new profile (right-click > **Export > JEX**), switch back to your usual profile and import that file. Anything you bring back that is already there is duplicated.
+
+#### Finding a note's file
+
+A note's file is `<note-id>.md`, directly in the snapshot folder.
+
+- If the note still exists, its ID is shown as **ID** in **Note properties** (the Information button).
+- Otherwise search for its title, from inside the snapshot folder: `grep -lxF -- "My note title" *.md` (macOS, Linux), or `Select-String -Path *.md -SimpleMatch -Pattern "My note title" -List` (Windows PowerShell, which also lists files that only mention the text). Notebooks, tags and attachment details have `.md` files too, so more than one file may match.
+
+An attachment appears in a note's body as `:/<resource-id>`; the file is `resources/<resource-id>.<ext>`. To recover an overwritten attachment, copy that file from an older snapshot and attach it to the note again.
 
 ## Contributing
 
