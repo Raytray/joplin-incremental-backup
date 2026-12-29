@@ -183,13 +183,13 @@ function createPluginArchive(sourceDir, destPath) {
     throw new Error('Plugin archive was not created because the "dist" directory is empty');
   fs.removeSync(destPath);
 
-  tar.create(
+  // Synchronous: the archive is hashed as soon as this returns.
+  tar.createSync(
     {
       strict: true,
       portable: true,
       file: destPath,
       cwd: sourceDir,
-      sync: true,
     },
     distFiles,
   );
@@ -217,6 +217,8 @@ function onBuildCompleted() {
     validatePackageJson();
   } catch (error) {
     console.error(chalk.red(error.message));
+    // Fail the build, so a half-written publish/ cannot be released.
+    process.exitCode = 1;
   }
 }
 
