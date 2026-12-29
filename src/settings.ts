@@ -16,6 +16,7 @@ export const SETTING_KEYS = {
   backupTimeOfDay: 'backupTimeOfDay',
   onlyOnChange: 'onlyOnChange',
   stageLocally: 'stageLocally',
+  staleWarningDays: 'staleWarningDays',
   minFreeSpaceMb: 'minFreeSpaceMb',
   excludedNotebooks: 'excludedNotebooks',
   lastBackup: 'lastBackup',
@@ -26,9 +27,14 @@ export const SETTING_KEYS = {
   lastBackupResultJson: 'lastBackupResultJson',
   // JSON array of backup directories this plugin has set up (and marked).
   initializedBackupRoots: 'initializedBackupRoots',
+  // When the "no backup has succeeded" warning was last shown (ISO time).
+  lastStaleWarning: 'lastStaleWarning',
 } as const;
 
 export const DEFAULT_INTERVAL_HOURS = 24;
+/** Default for "Warn when no backup has succeeded for (days)". */
+export const DEFAULT_STALE_WARNING_DAYS = 3;
+const MAX_STALE_WARNING_DAYS = 365;
 
 export const BYTES_PER_MIB = 1024 * 1024;
 /** Default for `minFreeSpaceMb`: the same threshold as `DEFAULT_MIN_FREE_BYTES`. */
@@ -49,6 +55,8 @@ export interface Settings {
   onlyOnChange: boolean;
   /** Export to a local folder first and write only new or changed files to the backup directory. */
   stageLocally: boolean;
+  /** Days without a successful backup before warning; 0 turns the warning off. */
+  staleWarningDays: number;
   /** Backups are refused when the backup drive has less than this much free space (MiB). */
   minFreeSpaceMb: number;
   /** Notebook titles or `Parent/Child` paths left out of backups, with their sub-notebooks. */
@@ -59,6 +67,8 @@ export interface Settings {
   lastBackupResultJson?: string;
   /** Backup directories this plugin has set up before (see `prepareBackupRoot`). */
   initializedBackupRoots: string[];
+  /** When the stale-backup warning was last shown (ISO time), or ''. */
+  lastStaleWarning: string;
 }
 
 export function buildSettings(): Record<string, SettingItem> {
@@ -127,6 +137,20 @@ export function buildSettings(): Record<string, SettingItem> {
         'drives, but needs free local space about the size of the vault. If the local folder ' +
         'cannot be used, the backup is staged on the backup drive as usual.',
     },
+    [SETTING_KEYS.staleWarningDays]: {
+      value: DEFAULT_STALE_WARNING_DAYS,
+      type: SettingItemType.Int,
+      public: true,
+      section: SETTING_SECTION_NAME,
+      label: 'Warn when no backup has succeeded for (days)',
+      description:
+        'While automatic backups keep failing, show a warning at most once a day once the last ' +
+        'successful backup is this old. Never sooner than three backup intervals. Set to 0 to ' +
+        'turn the warning off.',
+      minimum: 0,
+      maximum: MAX_STALE_WARNING_DAYS,
+      step: 1,
+    },
     [SETTING_KEYS.minFreeSpaceMb]: {
       value: DEFAULT_MIN_FREE_SPACE_MB,
       type: SettingItemType.Int,
@@ -191,6 +215,13 @@ export function buildSettings(): Record<string, SettingItem> {
       section: SETTING_SECTION_NAME,
       label: 'Initialized backup directories',
     },
+    [SETTING_KEYS.lastStaleWarning]: {
+      value: '',
+      type: SettingItemType.String,
+      public: false,
+      section: SETTING_SECTION_NAME,
+      label: 'Last stale-backup warning',
+    },
   };
 }
 
@@ -248,6 +279,21 @@ export async function registerSettings(): Promise<void> {
   await joplin.settings.registerSection(SETTING_SECTION_NAME, section);
   await joplin.settings.registerSettings({ ...buildSettings(), ...buildRetiredSettings() });
   await clearRetiredSettings();
+}
+
+/**
+ * A whole number from 0 to `max`; anything unusable, including a blank value
+ * (which `Number` would read as 0, the "off" value), gives `fallback`.
+ */
+function wholeNumberSetting(value: unknown, fallback: number, max: number): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (value === '' || value === null || !Number.isFinite(parsed) || parsed < 0) return fallback;
+  return Math.min(Math.floor(parsed), max);
+}
+
+/** Days for the stale-backup warning. */
+export function normalizeStaleWarningDays(value: unknown): number {
+  return wholeNumberSetting(value, DEFAULT_STALE_WARNING_DAYS, MAX_STALE_WARNING_DAYS);
 }
 
 export function normalizeInterval(value: unknown): number {
@@ -309,11 +355,7 @@ function readTimeOfDay(value: unknown): string {
 
 /** Clamp a `minFreeSpaceMb` value; anything unusable falls back to the default. */
 export function normalizeMinFreeSpaceMb(value: unknown): number {
-  const parsed = typeof value === 'number' ? value : Number(value);
-  if (value === '' || value === null || !Number.isFinite(parsed) || parsed < 0) {
-    return DEFAULT_MIN_FREE_SPACE_MB;
-  }
-  return Math.min(Math.floor(parsed), MAX_MIN_FREE_SPACE_MB);
+  return wholeNumberSetting(value, DEFAULT_MIN_FREE_SPACE_MB, MAX_MIN_FREE_SPACE_MB);
 }
 
 export const MISSING_BACKUP_PATH_MESSAGE =
@@ -388,6 +430,7 @@ export async function getSettings(): Promise<Settings> {
     backupTimeOfDay: readTimeOfDay(values[SETTING_KEYS.backupTimeOfDay]),
     onlyOnChange: values[SETTING_KEYS.onlyOnChange] !== false,
     stageLocally: values[SETTING_KEYS.stageLocally] === true,
+    staleWarningDays: normalizeStaleWarningDays(values[SETTING_KEYS.staleWarningDays]),
     minFreeSpaceMb: normalizeMinFreeSpaceMb(values[SETTING_KEYS.minFreeSpaceMb]),
     excludedNotebooks: parseExcludedNotebooks(values[SETTING_KEYS.excludedNotebooks]),
     lastBackup: String(values[SETTING_KEYS.lastBackup] ?? ''),
@@ -395,6 +438,7 @@ export async function getSettings(): Promise<Settings> {
     lastBackupResult: String(values[SETTING_KEYS.lastBackupResult] ?? ''),
     lastBackupResultJson: String(values[SETTING_KEYS.lastBackupResultJson] ?? ''),
     initializedBackupRoots: parseStringArray(values[SETTING_KEYS.initializedBackupRoots]),
+    lastStaleWarning: String(values[SETTING_KEYS.lastStaleWarning] ?? ''),
   };
 }
 
@@ -442,6 +486,14 @@ export async function setLastSnapshot(snapshotDirName: string): Promise<void> {
 
 export async function setLastBackupResult(value: string): Promise<void> {
   await joplin.settings.setValue(SETTING_KEYS.lastBackupResult, value);
+}
+
+export async function getLastBackupResultJson(): Promise<string> {
+  return String((await joplin.settings.value(SETTING_KEYS.lastBackupResultJson)) ?? '');
+}
+
+export async function setLastStaleWarning(value: string): Promise<void> {
+  await joplin.settings.setValue(SETTING_KEYS.lastStaleWarning, value);
 }
 
 export async function setLastBackupResultJson(value: string): Promise<void> {

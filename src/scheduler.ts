@@ -12,8 +12,9 @@ import {
   SETTING_KEYS,
 } from './settings';
 import type { Settings } from './settings';
-import { LockError } from './platform';
+import { bestEffort, LockError } from './platform';
 import { listSnapshots } from './retention';
+import { warnIfBackupsStale } from './staleWarning';
 
 export { parseLastBackup } from './settings';
 
@@ -71,6 +72,8 @@ export interface SchedulerDependencies {
   now?: () => number;
   /** Whether a backup directory already holds at least one snapshot. */
   hasSnapshots?: (backupPath: string) => Promise<boolean>;
+  /** Warn if backups have been failing for too long (see `warnIfBackupsStale`). */
+  warnIfStale?: (intervalMs: number) => Promise<void>;
 }
 
 async function directoryHasSnapshots(backupPath: string): Promise<boolean> {
@@ -128,6 +131,7 @@ export class Scheduler {
   private readonly loadSettings: () => Promise<Settings>;
   private readonly now: () => number;
   private readonly hasSnapshots: (backupPath: string) => Promise<boolean>;
+  private readonly warnIfStale: (intervalMs: number) => Promise<void>;
 
   constructor(dependencies: SchedulerDependencies = {}) {
     this.runBackup = dependencies.runBackup ?? runBackup;
@@ -137,6 +141,8 @@ export class Scheduler {
     this.loadSettings = dependencies.loadSettings ?? getSettings;
     this.now = dependencies.now ?? (() => Date.now());
     this.hasSnapshots = dependencies.hasSnapshots ?? directoryHasSnapshots;
+    this.warnIfStale =
+      dependencies.warnIfStale ?? ((intervalMs) => warnIfBackupsStale(intervalMs, this.now()));
   }
 
   isRunning(): boolean {
@@ -366,6 +372,13 @@ export class Scheduler {
     }
 
     if (outcome.kind === 'failed') {
+      // Retries after the first failure are quiet, so a backup that stays
+      // broken would go unnoticed. Not awaited: the retry must not wait on a toast.
+      void bestEffort(
+        () => this.warnIfStale(this.intervalMs),
+        'Could not check how long backups have been failing.',
+      );
+
       // Retry sooner than a full interval would, backing off while failures repeat.
       const delay = this.failureRetryDelay();
       logger.warn(

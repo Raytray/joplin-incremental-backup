@@ -49,6 +49,8 @@ function makeSettings(backupInterval: number, lastBackup = '', backupPath = BACK
     lastBackup,
     lastSnapshot: '',
     initializedBackupRoots: [],
+    staleWarningDays: 3,
+    lastStaleWarning: '',
   };
 }
 
@@ -500,6 +502,76 @@ describe('Scheduler — repeated failures', () => {
     // Armed: the first schedule, the restarted one, then the retry. The old
     // run's failure re-armed nothing.
     await vi.waitFor(() => expect(manual.timers).toHaveLength(3));
+    expect(manual.last()!.timeout).toBe(5 * MINUTE);
+  });
+
+  it('checks for stale backups after every failed scheduled run, and only then', async () => {
+    const manual = createManualTimers();
+    const outcomes = ['fail', 'fail', 'lock', 'ok', 'fail'];
+    let index = 0;
+    const checks: number[] = [];
+    const scheduler = createScheduler({
+      runBackup: async () => {
+        const outcome = outcomes[index++];
+        if (outcome === 'fail') throw new Error('drive missing');
+        if (outcome === 'lock') throw new LockError('/backups/.backup.lock');
+        return successResult();
+      },
+      warnIfStale: async (intervalMs) => {
+        checks.push(intervalMs);
+      },
+      setTimeoutFn: manual.setTimeoutFn,
+      clearTimeoutFn: manual.clearTimeoutFn,
+      loadSettings: async () => makeSettings(24),
+      now: () => NOW,
+    });
+    scheduler.start(24, new Date(NOW - 25 * HOUR_IN_MS).toISOString());
+
+    const ran: number[] = [];
+    for (let run = 1; run <= outcomes.length; run++) {
+      manual.fire(manual.last()!);
+      await vi.waitFor(() => expect(manual.timers).toHaveLength(run + 1));
+      ran.push(checks.length);
+    }
+    // Checked after runs 1, 2 and 5 (the failures), never after contention or success.
+    expect(ran).toEqual([1, 2, 2, 2, 3]);
+    expect(checks.every((intervalMs) => intervalMs === 24 * HOUR_IN_MS)).toBe(true);
+  });
+
+  it('arms the retry without waiting for the stale check', async () => {
+    const manual = createManualTimers();
+    const scheduler = createScheduler({
+      runBackup: async () => {
+        throw new Error('drive missing');
+      },
+      warnIfStale: () => new Promise<void>(() => {}), // a toast call that never settles
+      setTimeoutFn: manual.setTimeoutFn,
+      clearTimeoutFn: manual.clearTimeoutFn,
+      loadSettings: async () => makeSettings(24),
+      now: () => NOW,
+    });
+    scheduler.start(24, new Date(NOW - 25 * HOUR_IN_MS).toISOString());
+    manual.fire(manual.last()!);
+    await vi.waitFor(() => expect(manual.timers).toHaveLength(2));
+  });
+
+  it('keeps scheduling when the stale check throws', async () => {
+    const manual = createManualTimers();
+    const scheduler = createScheduler({
+      runBackup: async () => {
+        throw new Error('drive missing');
+      },
+      warnIfStale: async () => {
+        throw new Error('settings unavailable');
+      },
+      setTimeoutFn: manual.setTimeoutFn,
+      clearTimeoutFn: manual.clearTimeoutFn,
+      loadSettings: async () => makeSettings(24),
+      now: () => NOW,
+    });
+    scheduler.start(24, new Date(NOW - 25 * HOUR_IN_MS).toISOString());
+    manual.fire(manual.last()!);
+    await vi.waitFor(() => expect(manual.timers).toHaveLength(2));
     expect(manual.last()!.timeout).toBe(5 * MINUTE);
   });
 

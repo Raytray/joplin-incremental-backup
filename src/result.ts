@@ -69,7 +69,16 @@ interface RecordTimes {
   durationMs: number;
 }
 
-export type FailedRecord = RecordTimes & { status: 'failed'; error: string };
+export type FailedRecord = RecordTimes & {
+  status: 'failed';
+  error: string;
+  /**
+   * `startedAt` of the first run in the current streak of failed runs. Lets
+   * the stale-backup warning measure how long backups have been failing when
+   * none has ever succeeded. Absent in records written by older versions.
+   */
+  failingSince?: string;
+};
 
 export type CompletedRecord = RecordTimes & {
   status: 'skipped' | 'success';
@@ -126,6 +135,28 @@ export async function persistResult(summary: string, record: BackupRecord): Prom
   }, 'Could not record the backup result.');
 }
 
+/** The stored record, or `null` when there is none or it cannot be parsed. */
+export function parseRecord(json: string): Record<string, unknown> | null {
+  if (!json) return null;
+  try {
+    const value: unknown = JSON.parse(json);
+    return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `failingSince` for a new failed record: carried over from the previous
+ * record when that one failed too, otherwise this run's `startedAt`.
+ */
+export function failureStreakStart(previousJson: string, startedAt: string): string {
+  const previous = parseRecord(previousJson);
+  if (previous?.status !== 'failed') return startedAt;
+  if (typeof previous.failingSince === 'string') return previous.failingSince;
+  return typeof previous.startedAt === 'string' ? previous.startedAt : startedAt;
+}
+
 const stringList = (value: unknown): string[] =>
   Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];
 
@@ -149,16 +180,8 @@ function formatList(title: string, items: string[], total: number): string {
  */
 export function formatLastBackupResult(summary: string, json: string): string {
   let message = summary || 'No backup run has been recorded yet.';
-  if (!json) return message;
-
-  let parsed: Record<string, unknown>;
-  try {
-    const value: unknown = JSON.parse(json);
-    if (typeof value !== 'object' || value === null) return message;
-    parsed = value as Record<string, unknown>;
-  } catch {
-    return message;
-  }
+  const parsed = parseRecord(json);
+  if (!parsed) return message;
 
   if (typeof parsed.changes === 'object' && parsed.changes !== null) {
     const changes = parsed.changes as Record<string, unknown>;

@@ -63,6 +63,8 @@ describe('getSettings', () => {
       lastBackupResult: '',
       lastBackupResultJson: '',
       initializedBackupRoots: ['/tmp/backups'],
+      staleWarningDays: 3,
+      lastStaleWarning: '',
     });
   });
 

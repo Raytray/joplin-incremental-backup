@@ -1787,6 +1787,44 @@ describe('runBackup — result timestamps', () => {
   });
 });
 
+describe('runBackup — failure streak', () => {
+  const lastRecord = () => JSON.parse(String(mockState.values[SETTING_KEYS.lastBackupResultJson]));
+  const failExport = () => {
+    mockState.commandHandlers.exportFolders = async () => {
+      throw new Error('boom');
+    };
+  };
+
+  it('records when a failure streak started, and keeps it across failures', async () => {
+    vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    failExport();
+    const first = new Date('2026-03-04T05:06:07.000Z');
+    await expect(run({ now: first })).rejects.toThrow('boom');
+    const streakStart = lastRecord().failingSince;
+    expect(streakStart).toBe(lastRecord().startedAt);
+
+    await expect(run({ now: new Date('2026-03-05T05:06:07.000Z') })).rejects.toThrow('boom');
+    expect(lastRecord().failingSince).toBe(streakStart);
+  });
+
+  it('starts a new streak after a success', async () => {
+    vi.spyOn(logger, 'error').mockImplementation(() => undefined);
+    mockState.values[SETTING_KEYS.lastBackupResultJson] = JSON.stringify({
+      status: 'failed',
+      failingSince: '2020-01-01T00:00:00.000Z',
+      error: 'old',
+    });
+    await run();
+    expect(lastRecord().status).toBe('success');
+
+    // Export again (instead of skipping as unchanged) so the run reaches the export.
+    mockState.values[SETTING_KEYS.onlyOnChange] = false;
+    failExport();
+    await expect(run()).rejects.toThrow('boom');
+    expect(lastRecord().failingSince).toBe(lastRecord().startedAt);
+  });
+});
+
 describe('runBackup — local staging', () => {
   const LOCAL_ROOT = path.join(mockState.dataDir, LOCAL_STAGING_DIR_NAME);
   const SNAPSHOT_ROOT = path.join(BACKUP_ROOT, PROFILE);

@@ -30,6 +30,7 @@ import {
   addInitializedBackupRoot,
   getLastBackup,
   configuredBackupRoot,
+  getLastBackupResultJson,
   BYTES_PER_MIB,
   getSettings,
   isKnownBackupRoot,
@@ -41,6 +42,7 @@ import { ToastType } from 'api/types';
 import {
   computeChanges,
   describeWarnings,
+  failureStreakStart,
   formatChangeCounts,
   formatSeconds,
   persistResult,
@@ -403,13 +405,19 @@ async function recordFailure(
     toast({ message: `Backup failed after ${duration}.`, type: ToastType.Error, duration: 6000 });
   }
   const finishedIso = finishedAt.toISOString();
+  const startedIso = new Date(startTime).toISOString();
+  let failingSince = startedIso;
+  await bestEffort(async () => {
+    failingSince = failureStreakStart(await getLastBackupResultJson(), startedIso);
+  }, 'Could not read the previous backup result.');
   // persistResult never throws, so it cannot mask the original error.
   await persistResult(`${finishedIso} — failed — ${duration} — ${message}`, {
     status: 'failed',
-    startedAt: new Date(startTime).toISOString(),
+    startedAt: startedIso,
     finishedAt: finishedIso,
     durationMs,
     error: message,
+    failingSince,
   });
 }
 
