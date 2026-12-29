@@ -130,7 +130,7 @@ npm run dist     # rebuild publish/ (the .jpl and its .json) after changes
 
 To try a build in Joplin, install `publish/io.github.raytray.joplin-incremental-backup.jpl` with **Install from file** in the Plugins section of Joplin's settings.
 
-The plugin entry point is `src/index.ts` and its manifest is `src/manifest.json`. The project started from the `generator-joplin` scaffold, but don't refresh it with the generator: its template pins older dev dependencies and would overwrite `tsconfig.json` and `webpack.config.js`. Update dependencies directly with npm (Dependabot opens monthly PRs for this).
+The plugin entry point is `src/index.ts` and its manifest is `src/manifest.json`. The project started from the `generator-joplin` scaffold, but don't refresh it with the generator: its template pins older dev dependencies and would overwrite `tsconfig.json` and `webpack.config.js`. Update dependencies directly with npm.
 
 ### Before opening a pull request
 
